@@ -1,28 +1,42 @@
-import os
 import asyncio
+import os
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
-from google.generativeai import GenerativeModel
+from dotenv import load_dotenv
+import google.generativeai as genai
 
-# Bot tokenini kiriting
-BOT_TOKEN = "TOKENINGIZNI_SHU_YERGA_YAZING"
+# .env faylidan o'zgaruvchilarni yuklash
+load_dotenv()
 
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+# Gemini sozlamalari
+genai.configure(api_key=GEMINI_API_KEY)
+model = genai.GenerativeModel("gemini-2.5-flash")
+
+# Telegram bot sozlamalari
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Rasmiy ma'lumotlar matni
-BOT_INFO = (
-    "Osteowell - bo'g'imlar va suyaklar salomatligi uchun innovatsion yechim.\n\n"
-    "Ushbu bot bo'g'imlar og'riqlari, suyak to'qimalarini tiklash va profilaktika qoidalari bo'yicha aniq ma'lumotlar va Gemini API asosida maslahatlar beradi."
-)
 
-@dp.message(Command("start"))
-async def start_handler(message: types.Message):
-    await message.answer(BOT_INFO)
+@dp.message()
+async def handle_message(message: types.Message):
+    try:
+        response = model.generate_content(message.text)
+        await message.answer(response.text)
+    except Exception as e:
+        await message.answer(
+            "Kechirasiz, javob olishda xatolik yuz berdi."
+        )
+
 
 async def main():
-    await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
+    
+    import asyncio
+
     asyncio.run(main())
