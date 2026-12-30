@@ -1,13 +1,14 @@
 
 import os
+import re
 import csv
 import math
-import sqlite3
 import logging
 import asyncio
-
-from pathlib import Path
+import unicodedata
+import sqlite3
 from datetime import datetime, timezone, timedelta
+from difflib import SequenceMatcher
 
 import aiohttp
 from dotenv import load_dotenv
@@ -17,233 +18,263 @@ from telegram import (
     Update,
     KeyboardButton,
     ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
     InlineKeyboardButton,
-    InlineKeyboardMarkup
+    InlineKeyboardMarkup,
 )
-
-from telegram.constants import ChatAction
-
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
     ContextTypes,
-    filters
+    filters,
 )
 
-
-# =====================================
+# ============================================================
 # 1. SOZLAMALAR
-# =====================================
+# ============================================================
 
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-
-GEMINI_MODEL = os.getenv(
-    "GEMINI_MODEL",
-    "gemini-2.5-flash"
-)
-
-DB_PATH = os.getenv(
-    "DB_PATH",
-    "ostoewell.db"
-)
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+DB_PATH = os.getenv("DB_PATH", "ostoewell.db")
+STOCK_CSV = os.getenv("STOCK_CSV", "inventory.csv")
 
 if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN topilmadi")
+    raise RuntimeError("BOT_TOKEN kiritilmagan.")
 
 if not GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY topilmadi")
-
+    raise RuntimeError("GEMINI_API_KEY kiritilmagan.")
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
-log = logging.getLogger("OsteowellAI")
+log = logging.getLogger("osteowell_bot")
+ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-client = genai.Client(
-    api_key=GEMINI_API_KEY
-)
+OVERPASS_ENDPOINTS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+
+NOMINATIM_SEARCH = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_REVERSE = "https://nominatim.openstreetmap.org/reverse"
+
+USER_AGENT = "OsteowellAI-TelegramBot/1.0"
+STOCK_MAX_AGE_HOURS = 12
+MAX_RESULTS = 50
 
 
-# =====================================
-# 2. OSTEOWELL BILIMLAR BAZASI
-# =====================================
+# ============================================================
+# 2. MAHSULOT NOMLARINI ANIQLASH
+# ============================================================
 
-PRODUCT_KNOWLEDGE = """
-MAHSULOT NOMI:
-WellNor Osteowell.
+PRODUCT_ALIASES = [
+    "osteowell",
+    "ostoewell",
+    "osteo well",
+    "osteo-well",
+    "osteowel",
+    "osteowelll",
+    "osteowil",
+    "osteowall",
+    "osteovel",
+    "остеовел",
+    "остеовелл",
+    "остеовэл",
+    "остеовэлл",
+    "остео вел",
+    "остео велл",
+    "остевел",
+    "остевелл",
+]
 
-MAHSULOT TURI:
-Suyak va bo'g'imlar salomatligini
-qo'llab-quvvatlash uchun kompleks formula.
+BRAND_ALIASES = [
+    "wellnor",
+    "well nor",
+    "велнор",
+    "вел нор",
+]
 
-QADOQ:
-60 tabletka.
+CYRILLIC_TO_LATIN = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g",
+    "д": "d", "е": "e", "ё": "yo", "ж": "zh",
+    "з": "z", "и": "i", "й": "y", "к": "k",
+    "л": "l", "м": "m", "н": "n", "о": "o",
+    "п": "p", "р": "r", "с": "s", "т": "t",
+    "у": "u", "ф": "f", "х": "x", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "",
+    "ь": "", "ы": "y", "э": "e", "ю": "yu",
+    "я": "ya",
+})
 
-YOSH:
-16 yoshdan kattalar uchun.
 
-TARKIBI (1 TABLETKADA):
+def normalize(value):
+    value = unicodedata.normalize(
+        "NFKC",
+        str(value or "")
+    ).lower()
 
-1. Kalsiy sitrat — 500 mg.
-2. Vitamin D3 — 600 IU (15 mkg).
-3. Vitamin K2 MK-7 — 45 mkg.
-4. Rux sitrat — 15 mg.
+    value = value.translate(CYRILLIC_TO_LATIN)
 
-TAQDIMOTDA KELTIRILGAN XUSUSIYATLAR:
+    return re.sub(r"[^a-z0-9]", "", value)
 
-- Suyak zichligini saqlashga yordam beradi.
-- Suyak salomatligini qo'llab-quvvatlaydi.
-- Osteoporoz xavfini kamaytirishga yordam berishi mumkin.
-- Suyak bitishi jarayonini qo'llab-quvvatlaydi.
-- Bo'g'im harakatchanligini qo'llab-quvvatlaydi.
-- Mushak-skelet tizimi salomatligini qo'llab-quvvatlaydi.
 
-TAQDIMOTDA KO'RSATILGAN GURUHLAR:
+NORMALIZED_ALIASES = [
+    normalize(x) for x in PRODUCT_ALIASES
+]
 
-- Osteopeniya va osteoporoz profilaktikasi.
-- Menopauza davridagi ayollar.
-- Katta yoshdagilar.
-- Siniqdan keyingi reabilitatsiya.
-- Bo'g'im muammolari bo'lgan shaxslar.
-- Uzoq immobilizatsiya davridagilar.
 
-QABUL QILISH TARTIBI:
+def is_product_mentioned(text):
+    raw = str(text or "").lower()
+    norm = normalize(raw)
 
-Taqdimotda kattalar uchun:
-1 tabletkadan kuniga 1–2 marta,
-ovqatdan keyin ko'rsatilgan.
+    if any(
+        alias and alias in norm
+        for alias in NORMALIZED_ALIASES
+    ):
+        return True
 
-60 tabletka 1–2 oylik miqdorga to'g'ri keladi.
+    words = re.findall(
+        r"[a-zA-Zа-яА-ЯёЁ]+",
+        raw
+    )
 
-QARSHI KO'RSATMALAR:
+    for size in (1, 2, 3):
+        for start in range(
+            max(0, len(words) - size + 1)
+        ):
+            candidate = normalize(
+                "".join(words[start:start + size])
+            )
 
-- Tarkibiy qismlarga allergiya.
-- Giperkalsemiya.
-- Buyrak yetishmovchiligi.
-- D vitamini gipervitaminozi.
+            if len(candidate) < 6:
+                continue
 
-EHTIYOT CHORALARI:
+            for known in NORMALIZED_ALIASES:
+                if SequenceMatcher(
+                    None,
+                    candidate,
+                    known
+                ).ratio() >= 0.84:
+                    return True
 
-- Varfarin qabul qiluvchilar K2 sababli
-  shifokor bilan maslahatlashishi kerak.
-- Buyrak toshi tarixi bo'lganlar
-  shifokor bilan maslahatlashishi kerak.
+    return False
 
-MUHIM:
 
-Bu ma'lumotlar mahsulot taqdimotiga asoslangan.
-Individual davolash yoki tashxis o'rnini bosmaydi.
-Homiladorlik, emizish va boshqa kasalliklarda
-shifokor bilan maslahatlashish kerak.
+def is_brand_mentioned(text):
+    norm = normalize(text)
+
+    return any(
+        normalize(x) in norm
+        for x in BRAND_ALIASES
+    )
+
+
+# ============================================================
+# 3. MAHSULOT MA'LUMOTLARI
+# ============================================================
+
+PRODUCT_INFO = """
+Mahsulot nomi: WellNor Osteowell.
+
+Osteowell, Ostoewell va Остеовел/Остеовелл
+mahsulot nomining turli yozilishlari.
+
+WellNor — brend nomi.
+
+Qadoq: shisha idish.
+Qopqoq ostida himoya plombasi mavjud.
+
+Mahsulot tarkibi, dozasi, klinik samarasi,
+qarshi ko'rsatmalari, narxi yoki ro'yxatdan
+o'tkazilishi haqida hujjatda tekshirilmagan
+ma'lumotni o'ylab topmang.
+
+Zarur bo'lsa, rasmiy yo'riqnoma yoki shifokor
+bilan tekshirishni tavsiya qiling.
 """
 
-
 SYSTEM_PROMPT = f"""
-Siz WellNor Osteowell AI yordamchisisiz.
+Siz WellNor Osteowell AI yordamchisiz.
 
-Sizning vazifangiz:
-Osteowell mahsuloti haqida to'g'ri,
-tushunarli va foydali ma'lumot berish.
-
-MAHSULOT MA'LUMOTLARI:
-
-{PRODUCT_KNOWLEDGE}
+{PRODUCT_INFO}
 
 QOIDALAR:
 
-1. O'zbek, rus va ingliz tillarida javob bering.
-2. Foydalanuvchi qaysi tilda yozsa, shu tilda javob bering.
-3. Savolga aniq va tushunarli javob bering.
-4. Mahsulot tarkibini tushuntiring.
-5. Har bir komponent vazifasini tushuntiring.
-6. Taqdimotda bo'lmagan ma'lumotlarni fakt deb aytmang.
-7. Soxta klinik tadqiqotlar yoki statistikalarni yaratmang.
-8. Tashxis qo'ymang.
-9. Shifokor o'rnini egallamang.
-10. Dorixonada mahsulot borligini tasdiqlangan
-    ma'lumot bo'lmasa aytmang.
-11. Foydalanuvchining sog'lig'i haqida
-    xavfli taxminlar qilmang.
-12. Savol Osteowell haqida bo'lmasa ham,
-    imkon qadar foydali javob bering.
-13. Shaxsiy ma'lumotlarni so'ramang.
-14. Foydalanuvchiga hurmat bilan murojaat qiling.
+- Foydalanuvchi qaysi tilda yozsa, shu tilda javob bering.
+- Osteowell nomining lotin va kirill yozilishlarini tushuning.
+- Tashxis qo'ymang.
+- Davolashni mustaqil belgilamang.
+- Tasdiqlanmagan tarkib va dozani aytmang.
+- Narxni taxmin qilmang.
+- Dorixona mavjudligini taxmin qilmang.
+- Foydalanuvchiga tushunarli va aniq javob bering.
 """
 
 
-# =====================================
-# 3. TILLAR
-# =====================================
+# ============================================================
+# 4. TILLAR
+# ============================================================
 
-TEXTS = {
+TEXT = {
     "uz": {
         "welcome": (
             "Assalomu alaykum!\n\n"
-            "Men Osteowell AI yordamchisiman.\n"
-            "Osteowell mahsuloti va uning tarkibi "
-            "haqida savollaringizga javob beraman."
+            "Men WellNor Osteowell AI yordamchisiman.\n"
+            "Mahsulot haqida savol bering yoki GPS orqali "
+            "dorixona qidiring."
+        ),
+        "location": (
+            "Dorixonalarni qidirish uchun GPS "
+            "joylashuvingizni yuboring."
+        ),
+        "searching": (
+            "Dorixonalar qidirilmoqda. "
+            "Bu biroz vaqt olishi mumkin."
         ),
         "consent": (
-            "Oldingi suhbatlarimizni eslab qolishimga "
-            "rozimisiz?\n\n"
-            "Rozilik bermasangiz ham botdan foydalanishingiz mumkin."
+            "Suhbat tarixini keyingi suhbatlarda "
+            "ishlatish uchun saqlashga rozimisiz?"
         ),
         "yes": "Roziligingiz qabul qilindi.",
-        "no": "Rozilik berilmadi. Suhbatlar saqlanmaydi.",
+        "no": "Suhbat tarixi saqlanmaydi.",
         "deleted": "Suhbat xotirasi o'chirildi.",
-        "location": "Yaqin dorixonalarni qidirish uchun GPS joylashuvingizni yuboring.",
-        "none": (
-            "Sizning hududingizda Osteowell mavjudligi "
-            "ishonchli tasdiqlangan dorixona topilmadi."
-        ),
-        "searching": "Joylashuvingiz qabul qilindi. Dorixonalarni qidiryapman...",
-        "error": "Hozircha xatolik yuz berdi. Keyinroq urinib ko'ring."
+        "error": "Xatolik yuz berdi. Keyinroq urinib ko'ring.",
     },
-
     "ru": {
         "welcome": (
-            "Здравствуйте!\n\n"
-            "Я AI-помощник Osteowell. "
-            "Задавайте вопросы о продукте."
+            "Здравствуйте! Я AI-помощник WellNor Osteowell."
         ),
-        "consent": "Разрешаете сохранять контекст наших бесед?",
+        "location": "Отправьте GPS-геолокацию для поиска аптек.",
+        "searching": "Ищу аптеки. Это может занять некоторое время.",
+        "consent": "Разрешаете сохранять историю бесед?",
         "yes": "Согласие принято.",
-        "no": "Согласие не предоставлено.",
+        "no": "История бесед не сохраняется.",
         "deleted": "История бесед удалена.",
-        "location": "Отправьте GPS для поиска ближайших аптек.",
-        "none": "Аптеки с подтвержденным наличием Osteowell не найдены.",
-        "searching": "Местоположение получено. Ищу аптеки...",
-        "error": "Произошла ошибка. Попробуйте позже."
+        "error": "Произошла ошибка. Попробуйте позже.",
     },
-
     "en": {
-        "welcome": (
-            "Hello!\n\n"
-            "I am the Osteowell AI assistant. "
-            "Ask me about the product."
-        ),
-        "consent": "Do you consent to saving conversation context?",
+        "welcome": "Hello! I am the WellNor Osteowell AI assistant.",
+        "location": "Share your GPS location to search for pharmacies.",
+        "searching": "Searching pharmacies. This may take a moment.",
+        "consent": "Do you consent to saving conversation history?",
         "yes": "Consent accepted.",
-        "no": "Consent not provided.",
+        "no": "Conversation history will not be saved.",
         "deleted": "Conversation memory deleted.",
-        "location": "Share your GPS location to find nearby pharmacies.",
-        "none": "No pharmacies with confirmed Osteowell availability were found.",
-        "searching": "Location received. Searching pharmacies...",
-        "error": "An error occurred. Please try again later."
-    }
+        "error": "An error occurred. Please try again later.",
+    },
 }
 
 
-def get_language(user):
-    code = (user.language_code or "uz").lower()
+def language_of(user):
+    code = (
+        getattr(user, "language_code", None) or "uz"
+    ).lower()
 
     if code.startswith("ru"):
         return "ru"
@@ -254,94 +285,105 @@ def get_language(user):
     return "uz"
 
 
-# =====================================
-# 4. MA'LUMOTLAR BAZASI
-# =====================================
+# ============================================================
+# 5. MA'LUMOTLAR BAZASI
+# ============================================================
 
-def connect_db():
-    con = sqlite3.connect(DB_PATH)
+def db_connect():
+    con = sqlite3.connect(
+        DB_PATH,
+        timeout=30
+    )
+
     con.row_factory = sqlite3.Row
+
     return con
 
 
 def init_db():
 
-    with connect_db() as con:
+    with db_connect() as con:
 
         con.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            language TEXT DEFAULT 'uz',
-            memory_consent INTEGER DEFAULT 0,
-            created_at TEXT
-        )
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                language TEXT NOT NULL DEFAULT 'uz',
+                consent INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
         """)
 
         con.execute("""
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            role TEXT,
-            content TEXT,
-            created_at TEXT
-        )
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
         """)
 
         con.execute("""
-        CREATE TABLE IF NOT EXISTS pharmacies (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            address TEXT NOT NULL,
-            lat REAL NOT NULL,
-            lon REAL NOT NULL,
-            region TEXT DEFAULT '',
-            phone TEXT DEFAULT '',
-            availability_confirmed INTEGER DEFAULT 0,
-            verified_at TEXT DEFAULT '',
-            source TEXT DEFAULT ''
-        )
+            CREATE TABLE IF NOT EXISTS pharmacies (
+                osm_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                address TEXT NOT NULL DEFAULT '',
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '',
+                district TEXT NOT NULL DEFAULT '',
+                stock_status TEXT NOT NULL DEFAULT 'unknown',
+                verified_at TEXT NOT NULL DEFAULT '',
+                stock_source TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS idx_pharmacy_region
+            ON pharmacies(region)
         """)
 
 
-def get_user(user_id, lang="uz"):
+def register_user(user_id, lang):
 
-    with connect_db() as con:
+    with db_connect() as con:
+
+        con.execute("""
+            INSERT OR IGNORE INTO users(
+                user_id, language, created_at
+            )
+            VALUES (?, ?, ?)
+        """, (
+            user_id,
+            lang,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+
+def consent_enabled(user_id):
+
+    with db_connect() as con:
 
         row = con.execute(
-            "SELECT * FROM users WHERE user_id=?",
+            "SELECT consent FROM users WHERE user_id=?",
             (user_id,)
         ).fetchone()
 
-        if not row:
-
-            con.execute("""
-            INSERT INTO users(user_id,language,created_at)
-            VALUES(?,?,?)
-            """, (
-                user_id,
-                lang,
-                datetime.now(timezone.utc).isoformat()
-            ))
-
-            row = con.execute(
-                "SELECT * FROM users WHERE user_id=?",
-                (user_id,)
-            ).fetchone()
-
-        return dict(row)
+    return bool(row and row["consent"])
 
 
-def save_consent(user_id, enabled):
+def set_consent(user_id, enabled):
 
-    with connect_db() as con:
+    with db_connect() as con:
 
         con.execute(
-            "UPDATE users SET memory_consent=? WHERE user_id=?",
-            (int(enabled), user_id)
+            "UPDATE users SET consent=? WHERE user_id=?",
+            (1 if enabled else 0, user_id)
         )
 
         if not enabled:
-
             con.execute(
                 "DELETE FROM messages WHERE user_id=?",
                 (user_id,)
@@ -350,56 +392,73 @@ def save_consent(user_id, enabled):
 
 def save_message(user_id, role, content):
 
-    with connect_db() as con:
+    if not consent_enabled(user_id):
+        return
+
+    with db_connect() as con:
 
         con.execute("""
-        INSERT INTO messages(user_id,role,content,created_at)
-        VALUES(?,?,?,?)
+            INSERT INTO messages(
+                user_id, role, content, created_at
+            )
+            VALUES (?, ?, ?, ?)
         """, (
             user_id,
             role,
-            content[:6000],
+            str(content)[:5000],
             datetime.now(timezone.utc).isoformat()
         ))
 
         con.execute("""
-        DELETE FROM messages
-        WHERE user_id=?
-        AND id NOT IN (
-            SELECT id FROM messages
+            DELETE FROM messages
             WHERE user_id=?
-            ORDER BY id DESC LIMIT 20
-        )
-        """, (user_id, user_id))
+            AND id NOT IN (
+                SELECT id FROM messages
+                WHERE user_id=?
+                ORDER BY id DESC
+                LIMIT 20
+            )
+        """, (
+            user_id,
+            user_id
+        ))
 
 
 def get_history(user_id):
 
-    with connect_db() as con:
+    if not consent_enabled(user_id):
+        return []
+
+    with db_connect() as con:
 
         rows = con.execute("""
-        SELECT role,content
-        FROM messages
-        WHERE user_id=?
-        ORDER BY id DESC LIMIT 12
+            SELECT role, content
+            FROM messages
+            WHERE user_id=?
+            ORDER BY id DESC
+            LIMIT 12
         """, (user_id,)).fetchall()
 
-    return list(reversed([dict(row) for row in rows]))
+    return list(reversed([
+        dict(row) for row in rows
+    ]))
 
 
-# =====================================
-# 5. DORIXONA CSV BAZASINI YUKLASH
-# =====================================
+# ============================================================
+# 6. DORIXONA ZAXIRASI CSV
+# ============================================================
 
-def import_pharmacies():
+def import_stock_csv():
 
-    path = Path("pharmacies.csv")
-
-    if not path.exists():
-        log.warning("pharmacies.csv topilmadi")
+    if not os.path.isfile(STOCK_CSV):
+        log.info(
+            "%s topilmadi. Zaxira aniqlanmagan bo'lib qoladi.",
+            STOCK_CSV
+        )
         return
 
-    with path.open(
+    with open(
+        STOCK_CSV,
         "r",
         encoding="utf-8-sig",
         newline=""
@@ -407,90 +466,89 @@ def import_pharmacies():
 
         reader = csv.DictReader(file)
 
-        with connect_db() as con:
+        required = {
+            "osm_id",
+            "stock_status",
+            "verified_at"
+        }
+
+        if (
+            not reader.fieldnames
+            or not required.issubset(set(reader.fieldnames))
+        ):
+            log.error(
+                "inventory.csv ustunlari noto'g'ri. "
+                "Kerakli ustunlar: %s",
+                required
+            )
+            return
+
+        with db_connect() as con:
 
             for row in reader:
 
+                osm_key = (
+                    row.get("osm_id") or ""
+                ).strip()
+
+                status = (
+                    row.get("stock_status") or ""
+                ).strip().lower()
+
+                verified_at = (
+                    row.get("verified_at") or ""
+                ).strip()
+
+                source = (
+                    row.get("source")
+                    or "inventory.csv"
+                ).strip()
+
+                if (
+                    not osm_key
+                    or status not in {"yes", "no"}
+                    or not verified_at
+                ):
+                    continue
+
                 try:
-
-                    name = row["name"].strip()
-                    address = row["address"].strip()
-
-                    lat = float(row["lat"])
-                    lon = float(row["lon"])
-
-                    confirmed = int(
-                        row.get("availability_confirmed", "0")
+                    stamp = datetime.fromisoformat(
+                        verified_at.replace("Z", "+00:00")
                     )
 
-                    verified = row.get(
-                        "verified_at", ""
-                    ).strip()
-
-                    if not confirmed or not verified:
-                        continue
-
-                    old = con.execute("""
-                    SELECT id FROM pharmacies
-                    WHERE name=? AND address=?
-                    """, (name, address)).fetchone()
-
-                    values = (
-                        name,
-                        address,
-                        lat,
-                        lon,
-                        row.get("region", ""),
-                        row.get("phone", ""),
-                        1,
-                        verified,
-                        row.get("source", "CSV")
-                    )
-
-                    if old:
-
-                        con.execute("""
-                        UPDATE pharmacies SET
-                        lat=?,lon=?,region=?,phone=?,
-                        availability_confirmed=?,
-                        verified_at=?,source=?
-                        WHERE id=?
-                        """, (
-                            lat,
-                            lon,
-                            row.get("region", ""),
-                            row.get("phone", ""),
-                            1,
-                            verified,
-                            row.get("source", "CSV"),
-                            old["id"]
-                        ))
-
-                    else:
-
-                        con.execute("""
-                        INSERT INTO pharmacies(
-                            name,address,lat,lon,region,phone,
-                            availability_confirmed,verified_at,source
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(
+                            tzinfo=timezone.utc
                         )
-                        VALUES(?,?,?,?,?,?,?,?,?)
-                        """, values)
 
-                except Exception as error:
-
+                except ValueError:
                     log.warning(
-                        "Dorixona qatori o'tkazib yuborildi: %s",
-                        error
+                        "Noto'g'ri sana: %s",
+                        verified_at
                     )
+                    continue
+
+                con.execute("""
+                    UPDATE pharmacies
+                    SET stock_status=?,
+                        verified_at=?,
+                        stock_source=?
+                    WHERE osm_id=?
+                """, (
+                    status,
+                    stamp.isoformat(),
+                    source,
+                    osm_key
+                ))
 
 
-# =====================================
-# 6. MASOFANI HISOBLASH
-# =====================================
+# ============================================================
+# 7. MASOFA HISOBLASH
+# ============================================================
 
-def calculate_distance(lat1, lon1, lat2, lon2):
+def haversine_km(lat1, lon1, lat2, lon2):
 
-    radius = 6371
+    earth_radius = 6371.0088
 
     p1 = math.radians(lat1)
     p2 = math.radians(lat2)
@@ -505,346 +563,308 @@ def calculate_distance(lat1, lon1, lat2, lon2):
         * math.sin(dl / 2) ** 2
     )
 
-    return 2 * radius * math.asin(math.sqrt(a))
+    return (
+        2
+        * earth_radius
+        * math.asin(math.sqrt(a))
+    )
 
 
-# =====================================
-# 7. GPS ORQALI VILOYATNI ANIQLASH
-# =====================================
+# ============================================================
+# 8. OPENSTREETMAP YORDAMIDA DORIXONA QIDIRISH
+# ============================================================
 
-async def get_region(lat, lon):
+def osm_id(element):
 
-    url = "https://nominatim.openstreetmap.org/reverse"
+    return (
+        str(element.get("type"))
+        + "-"
+        + str(element.get("id"))
+    )
 
-    params = {
-        "lat": lat,
-        "lon": lon,
-        "format": "jsonv2",
-        "accept-language": "uz"
+
+def element_point(element):
+
+    if element.get("type") == "node":
+
+        return (
+            element.get("lat"),
+            element.get("lon")
+        )
+
+    center = element.get("center") or {}
+
+    return (
+        center.get("lat"),
+        center.get("lon")
+    )
+
+
+def element_tags(element):
+
+    return element.get("tags") or {}
+
+
+def first_tag(tags, keys):
+
+    for key in keys:
+
+        value = tags.get(key)
+
+        if value:
+            return str(value).strip()
+
+    return ""
+
+
+def element_address(tags):
+
+    parts = []
+
+    street = first_tag(
+        tags,
+        ["addr:street", "addr:place"]
+    )
+
+    number = first_tag(
+        tags,
+        ["addr:housenumber"]
+    )
+
+    locality = first_tag(
+        tags,
+        [
+            "addr:suburb",
+            "addr:quarter",
+            "addr:city",
+            "addr:town",
+            "addr:village"
+        ]
+    )
+
+    if street:
+
+        parts.append(
+            street + (
+                f", {number}" if number else ""
+            )
+        )
+
+    elif number:
+        parts.append(number)
+
+    if locality and locality not in parts:
+        parts.append(locality)
+
+    return ", ".join(parts)
+
+
+def save_pharmacy(element, region="", district=""):
+
+    tags = element_tags(element)
+
+    lat, lon = element_point(element)
+
+    if lat is None or lon is None:
+        return None
+
+    name = first_tag(
+        tags,
+        ["name", "name:uz", "name:ru", "brand", "operator"]
+    ) or "Dorixona"
+
+    address = element_address(tags)
+
+    phone = first_tag(
+        tags,
+        ["phone", "contact:phone", "mobile"]
+    )
+
+    key = osm_id(element)
+
+    with db_connect() as con:
+
+        con.execute("""
+            INSERT INTO pharmacies(
+                osm_id, name, address, lat, lon,
+                phone, region, district, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+
+            ON CONFLICT(osm_id) DO UPDATE SET
+                name=excluded.name,
+
+                address=CASE
+                    WHEN excluded.address<>''
+                    THEN excluded.address
+                    ELSE pharmacies.address
+                END,
+
+                lat=excluded.lat,
+                lon=excluded.lon,
+
+                phone=CASE
+                    WHEN excluded.phone<>''
+                    THEN excluded.phone
+                    ELSE pharmacies.phone
+                END,
+
+                region=CASE
+                    WHEN excluded.region<>''
+                    THEN excluded.region
+                    ELSE pharmacies.region
+                END,
+
+                district=CASE
+                    WHEN excluded.district<>''
+                    THEN excluded.district
+                    ELSE pharmacies.district
+                END,
+
+                updated_at=excluded.updated_at
+        """, (
+            key,
+            name,
+            address,
+            float(lat),
+            float(lon),
+            phone,
+            region,
+            district,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+    return {
+        "osm_id": key,
+        "name": name,
+        "address": (
+            address
+            or "Xaritada to'liq manzil ko'rsatilmagan"
+        ),
+        "lat": float(lat),
+        "lon": float(lon),
+        "phone": phone,
     }
+
+
+async def overpass_query(query):
+
+    timeout = aiohttp.ClientTimeout(total=180)
 
     headers = {
-        "User-Agent": "OsteowellAI-TelegramBot/1.0"
+        "User-Agent": USER_AGENT
     }
-
-    timeout = aiohttp.ClientTimeout(total=20)
 
     async with aiohttp.ClientSession(
         timeout=timeout,
         headers=headers
     ) as session:
 
-        async with session.get(
-            url,
-            params=params
-        ) as response:
+        for endpoint in OVERPASS_ENDPOINTS:
 
-            if response.status != 200:
-                return ""
+            try:
 
-            data = await response.json()
+                async with session.post(
+                    endpoint,
+                    data={"data": query}
+                ) as response:
 
-    address = data.get("address", {})
+                    if response.status == 200:
+                        return await response.json()
 
-    return (
-        address.get("state")
-        or address.get("region")
-        or ""
-    )
+                    log.warning(
+                        "Overpass status: %s",
+                        response.status
+                    )
 
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError
+            ) as error:
 
-# =====================================
-# 8. TASDIQLANGAN DORIXONALARNI QIDIRISH
-# =====================================
-
-def search_pharmacies(lat, lon, radius=None, region=""):
-
-    with connect_db() as con:
-
-        rows = con.execute("""
-        SELECT * FROM pharmacies
-        WHERE availability_confirmed=1
-        """).fetchall()
-
-    results = []
-
-    now = datetime.now(timezone.utc)
-
-    for row in rows:
-
-        pharmacy = dict(row)
-
-        try:
-
-            verified = datetime.fromisoformat(
-                pharmacy["verified_at"].replace(
-                    "Z", "+00:00"
-                )
-            )
-
-            if verified.tzinfo is None:
-
-                verified = verified.replace(
-                    tzinfo=timezone.utc
+                log.warning(
+                    "Overpass xatosi: %s",
+                    error
                 )
 
-            # 12 soatdan eski tasdiqni ko'rsatmaymiz.
+    return {"elements": []}
 
-            if now - verified > timedelta(hours=12):
-                continue
 
-        except Exception:
+def deduplicate(pharmacies):
+
+    unique = {}
+
+    for item in pharmacies:
+        unique[item["osm_id"]] = item
+
+    return list(unique.values())
+
+
+async def search_nearby_osm(lat, lon, radius):
+
+    query = f"""
+    [out:json][timeout:150];
+
+    (
+      nwr["amenity"="pharmacy"]
+      (around:{int(radius)},{lat},{lon});
+
+      nwr["shop"="chemist"]
+      (around:{int(radius)},{lat},{lon});
+    );
+
+    out center tags;
+    """
+
+    data = await overpass_query(query)
+
+    found = []
+
+    for element in data.get("elements", []):
+
+        pharmacy = save_pharmacy(element)
+
+        if not pharmacy:
             continue
 
-        distance = calculate_distance(
+        pharmacy["distance"] = haversine_km(
             lat,
             lon,
             pharmacy["lat"],
             pharmacy["lon"]
         )
 
-        if radius is not None:
+        found.append(pharmacy)
 
-            if distance > radius:
-                continue
+    return deduplicate(found)
 
-        else:
 
-            if region and region.casefold() not in (
-                pharmacy["region"] or ""
-            ).casefold():
-                continue
+# ============================================================
+# 9. GPS ORQALI VILOYATNI ANIQLASH
+# ============================================================
 
-        pharmacy["distance"] = distance
+async def reverse_geography(lat, lon):
 
-        results.append(pharmacy)
+    params = {
+        "lat": lat,
+        "lon": lon,
+        "format": "jsonv2",
+        "addressdetails": 1,
+        "accept-language": "en",
+    }
 
-    return sorted(
-        results,
-        key=lambda item: item["distance"]
-    )
+    headers = {
+        "User-Agent": USER_AGENT
+    }
 
+    timeout = aiohttp.ClientTimeout(total=30)
 
-# =====================================
-# 9. START
-# =====================================
+    try:
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            headers=headers
+        ) as session:
 
-    user = update.effective_user
-
-    lang = get_language(user)
-
-    data = get_user(user.id, lang)
-
-    keyboard = [
-        [
-            KeyboardButton("📦 Osteowell haqida"),
-            KeyboardButton("📍 Dorixona qidirish")
-        ],
-        [
-            KeyboardButton("ℹ️ Yordam")
-        ]
-    ]
-
-    await update.message.reply_text(
-        TEXTS[lang]["welcome"],
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard,
-            resize_keyboard=True
-        )
-    )
-
-    if not data["memory_consent"]:
-
-        buttons = [[
-            InlineKeyboardButton(
-                "Roziman / Да / Yes",
-                callback_data="consent_yes"
-            ),
-            InlineKeyboardButton(
-                "Yo'q / Нет / No",
-                callback_data="consent_no"
-            )
-        ]]
-
-        await update.message.reply_text(
-            TEXTS[lang]["consent"],
-            reply_markup=InlineKeyboardMarkup(buttons)
-        )
-
-
-# =====================================
-# 10. YORDAM
-# =====================================
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    lang = get_language(update.effective_user)
-
-    message = """
-/start — Botni boshlash
-/mahsulot — Osteowell haqida
-/dorixona — Dorixona qidirish
-/rozilik — Xotiraga rozilik
-/xotirani_ochirish — Saqlangan suhbatlarni o'chirish
-"""
-
-    await update.message.reply_text(message)
-
-
-# =====================================
-# 11. ROZILIK
-# =====================================
-
-async def consent_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    lang = get_language(update.effective_user)
-
-    buttons = [[
-        InlineKeyboardButton(
-            "Roziman / Да / Yes",
-            callback_data="consent_yes"
-        ),
-        InlineKeyboardButton(
-            "Yo'q / Нет / No",
-            callback_data="consent_no"
-        )
-    ]]
-
-    await update.message.reply_text(
-        TEXTS[lang]["consent"],
-        reply_markup=InlineKeyboardMarkup(buttons)
-    )
-
-
-async def consent_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    query = update.callback_query
-
-    await query.answer()
-
-    enabled = query.data == "consent_yes"
-
-    save_consent(
-        query.from_user.id,
-        enabled
-    )
-
-    lang = get_language(query.from_user)
-
-    key = "yes" if enabled else "no"
-
-    await query.edit_message_text(
-        TEXTS[lang][key]
-    )
-
-
-async def forget_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    user_id = update.effective_user.id
-
-    save_consent(user_id, False)
-
-    lang = get_language(update.effective_user)
-
-    await update.message.reply_text(
-        TEXTS[lang]["deleted"]
-    )
-
-
-# =====================================
-# 12. OSTEOWELL MA'LUMOTI
-# =====================================
-
-async def product_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    lang = get_language(update.effective_user)
-
-    if lang == "ru":
-
-        message = """
-WellNor Osteowell
-
-Комплекс для поддержки здоровья костей и суставов.
-
-В упаковке: 60 таблеток.
-
-Состав одной таблетки:
-• Цитрат кальция — 500 мг
-• Витамин D3 — 600 IU
-• Витамин K2 MK-7 — 45 мкг
-• Цитрат цинка — 15 мг
-
-Информация о применении и противопоказаниях
-может быть предоставлена по запросу.
-"""
-
-    elif lang == "en":
-
-        message = """
-WellNor Osteowell
-
-A complex formula for bone and joint support.
-
-Package: 60 tablets.
-
-Composition per tablet:
-• Calcium citrate — 500 mg
-• Vitamin D3 — 600 IU
-• Vitamin K2 MK-7 — 45 mcg
-• Zinc citrate — 15 mg
-
-Ask me about usage and precautions.
-"""
-
-    else:
-
-        message = """
-WellNor OSTEOWELL
-
-Suyak va bo'g'imlar salomatligini
-qo'llab-quvvatlash uchun kompleks.
-
-Qadoqda: 60 ta tabletka.
-
-1 tabletkadagi tarkibi:
-
-• Kalsiy sitrat — 500 mg
-• Vitamin D3 — 600 IU (15 mkg)
-• Vitamin K2 MK-7 — 45 mkg
-• Rux sitrat — 15 mg
-
-Qabul qilish tartibi, tarkibi va
-ehtiyot choralari haqida savol berishingiz mumkin.
-"""
-
-    await update.message.reply_text(message)
-
-
-# =====================================
-# 13. DORIXONA QIDIRISH
-# =====================================
-
-async def pharmacy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    lang = get_language(update.effective_user)
-
-    keyboard = [[
-        KeyboardButton(
-            "📍 Joylashuvni yuborish",
-            request_location=True
-        )
-    ]]
-
-    await update.message.reply_text(
-        TEXTS[lang]["location"],
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard,
-            resize_keyboard=True,
-            one_time_keyboard=True
-        )
-    )
-
-
-async def location_handler(update: Update, context: ContextT
+            async with session.get(
+ 
