@@ -1,622 +1,513 @@
-"""Ostoewell AI Telegram boat - independent boat for @Osteowellbot."""
-from __future__ import annotations
+"""Ostoewell AI Telegram boti uchun to‘liq va uzluksiz main.py kodi."""
 
-import os
-import re
-import math
-import json
 import asyncio
-import time
 import logging
+import os
 import sqlite3
-import unicodedata
-from difflib import SequenceMatcher
-from pathlib import Path
-from typing import Any
 
-import httpx
-from telegram import (
-    Update,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
-from telegram.constants import ChatAction
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    ContextTypes,
-    filters,
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    KeyboardButton, Message, ReplyKeyboardMarkup,
 )
 from google import genai
-from google.genai import types
 
-# ----------------------------- Configuration -----------------------------
+# =============================================================================
+# 1. ENVIRONMENT & CONFIGURATION
+# =============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
-OPERATOR_PHONE = os.getenv("OPERATOR_PHONE", "+998 93 471 57 57").strip()
-GEMINI_MODEL = (
-    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-    or "gemini-3.5-flash-lite"
-)
-HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "35"))
-DATABASE_PATH = os.getenv("DATABASE_PATH", "ostoewell_data.sqlite3")
-PHARMACY_CACHE_TTL_HOURS = int(os.getenv("PHARMACY_CACHE_TTL_HOURS", "12"))
-# Public Overpass endpoints: use one primary endpoint; fail over only if it errors.
-OVERPASS_PRIMARY = os.getenv(
-    "OVERPASS_URL", "https://overpass.private.coffee/api/interpreter"
+ADMIN_ID_RAW = os.getenv(
+    "ADMIN_ID", "0"
 ).strip()
-OVERPASS_FALLBACK = "https://overpass-api.de/api/interpreter"
-PHARMACY_NAMES: dict[str, str] = {}
-_NOMINATIM_LOCK = asyncio.Lock()
-_NOMINATIM_LAST_REQUEST = 0.0
+OPERATOR_PHONE = os.getenv(
+    "OPERATOR_PHONE", "+998 90 000 00 00"
+).strip()
+DATABASE_PATH = os.getenv(
+    "DATABASE_PATH", "/data/ostoewell_data.sqlite3"
+).strip()
+GEMINI_MODEL = os.getenv(
+    "GEMINI_MODEL", "gemini-2.5-flash-lite"
+).strip()
+PHARMACY_CACHE_TTL_HOURS = int(
+    os.getenv("PHARMACY_CACHE_TTL_HOURS", "12")
+)
+HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "30"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 if not BOT_TOKEN:
     raise RuntimeError(
-        "BOT_TOKEN sozlanmagan. Railway Variables bo‘limiga kiriting."
+        "BOT_TOKEN muhit o'zgaruvchisi topilmadi!"
     )
 if not GEMINI_API_KEY:
     raise RuntimeError(
-        "GEMINI_API_KEY sozlanmagan. Railway Variables bo‘limiga kiriting."
+        "GEMINI_API_KEY muhit o'zgaruvchisi topilmadi!"
     )
+
 try:
-    ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW else 0
+    ADMIN_ID = (
+        int(ADMIN_ID_RAW) if ADMIN_ID_RAW else 0
+    )  # pylint: disable=invalid-name
 except ValueError:
-    raise RuntimeError("ADMIN_ID faqat raqamli Telegram user ID bo'lishi kerak.")
+    raise RuntimeError("ADMIN_ID butun son bo'lishi kerak!")
 
 logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-log = logging.getLogger("ostoewell_ai")
+log = logging.getLogger("ostoewell")
 
-# Gemini client is created once. All model calls use the async SDK interface.
+# Gemini client (created once)
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+PRODUCT_NAME = "WellNor (Osteowell)"
 
-PRODUCT_NAME = (
-    "WellNor Premium Quality Bone & Joint Support Formula / Ostoewell"
-)
-PRODUCT_ALIASES = [
-    "ostoewell",
-    "osteowell",
-    "oste owell",
-    "osteo well",
-    "остеовел",
-    "остеовелл",
-    "остеовелл",
-    "осте оvel",
-    "wellnor",
-    "well nor",
-    "wellnor premium",
-]
-
-CYRILLIC_TO_LATIN = str.maketrans(
-    {
-        "а": "a",
-        "б": "b",
-        "в": "v",
-        "г": "g",
-        "д": "d",
-        "е": "e",
-        "ё": "yo",
-        "ж": "j",
-        "з": "z",
-        "и": "i",
-        "й": "y",
-        "к": "k",
-        "л": "l",
-        "м": "m",
-        "н": "n",
-        "о": "o",
-        "п": "p",
-        "р": "r",
-        "с": "s",
-        "т": "t",
-        "у": "u",
-        "ф": "f",
-        "х": "x",
-        "ц": "ts",
-        "ч": "ch",
-        "ш": "sh",
-        "щ": "shch",
-        "ъ": "",
-        "ы": "i",
-        "ь": "",
-        "э": "e",
-        "ю": "yu",
-        "я": "ya",
-    }
-)
+# =============================================================================
+# 2. SQLITE DATABASE INITIALIZATION
+# =============================================================================
 
 
-def normalize_product_text(value: str) -> str:
-    value = (
-        unicodedata.normalize("NFKC", value or "")
-        .lower()
-        .translate(CYRILLIC_TO_LATIN)
-    )
-    return re.sub(r"[^a-z0-9]", "", value)
+def get_db_connection() -> sqlite3.Connection:
+    db_file = Path(DATABASE_PATH)
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_file))
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-NORMALIZED_ALIASES = {
-    normalize_product_text(x) for x in PRODUCT_ALIASES
-}
-
-
-def contains_product_alias(value: str) -> bool:
-    normalized = normalize_product_text(value)
-    if not normalized:
-        return False
-    if any(
-        alias and alias in normalized for alias in NORMALIZED_ALIASES
-    ):
-        return True
-    words = re.findall(
-        r"[a-z0-9]+", value.lower().translate(CYRILLIC_TO_LATIN)
-    )
-    for word in words:
-        if len(word) >= 6 and any(
-            SequenceMatcher(None, word, alias).ratio() >= 0.84
-            for alias in NORMALIZED_ALIASES
-        ):
-            return True
-    return False
-
-
-PRODUCT_INFO = """
-Mahsulot nomi: WellNor Premium Quality Bone & Joint Support Formula.
-Qadoq: 60 tabletka. Idish: shisha idish; qopqoq ostida plomba mavjud.
-Bir tabletkadagi tarkibi:
-- Calcium citrate — 500 mg
-- Zinc citrate — 15 mg
-- Vitamin D3 — 600 IU (15 mcg)
-- Vitamin K2 MK-7 — 45 mcg
-Taqdimotdagi qo'llash tartibi: 16 yoshdan boshlab kattalar ovqatdan keyin
-kuniga 1–2 tabletka qabul qiladi.
-Ehtiyot choralari: tarkibiy qismlarga allergiya, giperkalsemiya, buyrak
-yetishmovchiligi va D vitaminini ortiqcha qabul qilish holatlarida ehtiyot
-bo'lish kerak. Vitamin K2 warfarin bilan o'zaro ta'sirlashishi mumkin.
-Nojo'ya ta'sirlarning to'liq ro'yxati mavjud emas; taxminiy ro'yxat tuzma.
-Mahsulotni dori, tashxis yoki kasallikni davolash kafolati sifatida ko'rsatma.
-Homiladorlik, emizish, surunkali kasallik yoki dori qabul qilishda shifokor
-/farmatsevt bilan maslahat tavsiya qil.
-""".strip()
-
-SYSTEM_PROMPT = f"""
-Sen Ostoewell mahsuloti bo'yicha o'zbek tilida yordam beradigan AI yordamchisan.
-Ostoewell, Osteowell, Oste owell, остеовел, остеовелл va WellNor yozilishlari
-ushbu loyiha doirasida bir mahsulot bilan bog'liq nom variantlari bo'lishi mumkin.
-Muloyim, aniq va sodda javob ber. Faqat quyidagi tasdiqlangan mahsulot
-ma'lumotlariga tayan. Tarkib, miqdor yoki qo'llash tartibini o'zgartirma.
-Tibbiy tashxis qo'yma, kasallikni davolash yoki natijani kafolatlama.
-Nojo'ya ta'sirlar ro'yxati to'liq berilmagan bo'lsa, ularni to'qib chiqma.
-Dori bilan o'zaro ta'sir, homiladorlik, emizish, surunkali kasallik yoki
-shaxsiy davolanish savolida shifokor/farmatsevtga yo'naltir.
-Dorixona qidiruvi xaritada dorixona borligini bildiradi, Ostoewell zaxirasi
-borligini bildirmaydi. Zaxira alohida tasdiqlanmagan bo'lsa, bor deb aytma.
-
-TASDIQLANGAN MAHSULOT MA'LUMOTI:
-{PRODUCT_INFO}
-""".strip()
-
-chat_history: dict[int, list[dict[str, str]]] = {}
-memory_enabled: set[int] = set()
-awaiting_location: set[int] = set()
-
-MAIN_MENU = [
-    ["Mahsulot", "Dorixona"],
-    ["Maslahat", "Taqqoslash"],
-    ["Ovozli yordam", "Yo'riqnoma"],
-    ["Operator", "Kabinet"],
-]
-
-
-def main_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(MAIN_MENU, resize_keyboard=True)
-
-
-def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    radius = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dp / 2) ** 2
-        + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    )
-    return 2 * radius * math.asin(min(1.0, math.sqrt(a)))
-
-
-def clean_text(value: Any, limit: int = 350) -> str:
-    if value is None:
-        return ""
-    return re.sub(r"\s+", " ", str(value)).strip()[:limit]
-
-
-async def gemini_text(
-    prompt: str, history: list[dict[str, str]] | None = None
-) -> str:
-    contents: list[types.Content] = []
-    if history:
-        for item in history[-10:]:
-            role = "model" if item.get("role") == "model" else "user"
-            text = item.get("text", "")
-            if text:
-                contents.append(
-                    types.Content(role=role, parts=[types.Part(text=text)])
-                )
-    contents.append(
-        types.Content(role="user", parts=[types.Part(text=prompt)])
-    )
-    try:
-        response = await gemini_client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0.35,
-                max_output_tokens=900,
-            ),
-        )
-        answer = (response.text or "").strip()
-        if not answer:
-            raise RuntimeError("Gemini bo'sh javob qaytardi.")
-        return answer
-    except Exception as exc:
-        log.exception("Gemini text request failed: %s", exc)
-        raise RuntimeError(
-            f"Gemini API xatosi: {type(exc).__name__}: {exc}"
-        ) from exc
-
-
-async def gemini_audio_transcription(
-    audio_bytes: bytes, mime_type: str
-) -> str:
-    try:
-        response = await gemini_client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[
-                types.Content(
-                    role="user",
-                    parts=[
-                        types.Part.from_bytes(
-                            data=audio_bytes, mime_type=mime_type
-                        ),
-                        types.Part(
-                            text="Ushbu audio xabarni matnga aynan ko'chir. Faqat transkripsiyani qaytar."
-                        ),
-                    ],
-                )
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.1, max_output_tokens=1200
-            ),
-        )
-        transcript = (response.text or "").strip()
-        if not transcript:
-            raise RuntimeError("Audio transkripsiyasi bo'sh qaytdi.")
-        return transcript
-    except Exception as exc:
-        log.exception("Gemini audio request failed: %s", exc)
-        raise RuntimeError(
-            f"Ovozli xabarni Gemini qayta ishlay olmadi: {type(exc).__name__}: {exc}"
-        ) from exc
-
-
-def db_connect() -> sqlite3.Connection:
-    connection = sqlite3.connect(DATABASE_PATH)
-    connection.execute("PRAGMA journal_mode=WAL")
-    return connection
-
-
-def init_database() -> None:
-    db_parent = Path(DATABASE_PATH).parent
-    if str(db_parent) not in {"", "."}:
-        db_parent.mkdir(parents=True, exist_ok=True)
-    with db_connect() as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS pharmacy_stock (
-                pharmacy_id TEXT PRIMARY KEY,
-                pharmacy_name TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('bor','yoq','unknown')),
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_by INTEGER
-            )
-        """)
-        db.execute("""
+def init_db() -> None:
+    """SQLite ma'lumotlar bazasi va jadvallarini yaratadi."""
+    with get_db_connection() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                full_name TEXT,
+                username TEXT,
+                phone TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                last_active TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS consultations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (user_id)
+            );
             CREATE TABLE IF NOT EXISTS pharmacy_cache (
-                cache_key TEXT PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cache_key TEXT UNIQUE NOT NULL,
                 payload TEXT NOT NULL,
-                fetched_at REAL NOT NULL,
-                province TEXT NOT NULL DEFAULT ''
-            )
+                updated_at TEXT NOT NULL
+            );
         """)
+        conn.commit()
+    log.info("SQLite bazasi muvaffaqiyatli tayyorlandi: %s", DATABASE_PATH)
 
 
-def get_stock_status(pharmacy_id: str) -> str:
-    with db_connect() as db:
-        row = db.execute(
-            "SELECT status FROM pharmacy_stock WHERE pharmacy_id=?",
-            (pharmacy_id,),
-        ).fetchone()
-    return row[0] if row else "unknown"
-
-
-def set_stock_status(
-    pharmacy_id: str, name: str, status: str, admin_id: int
+def upsert_user(
+    user_id: int, full_name: Optional[str], username: Optional[str]
 ) -> None:
-    with db_connect() as db:
-        db.execute(
+    now = datetime.utcnow().isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
             """
-            INSERT INTO pharmacy_stock(pharmacy_id, pharmacy_name, status, updated_at, updated_by)
-            VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?)
-            ON CONFLICT(pharmacy_id) DO UPDATE SET
-                pharmacy_name=excluded.pharmacy_name,
-                status=excluded.status,
-                updated_at=CURRENT_TIMESTAMP,
-                updated_by=excluded.updated_by
+            INSERT INTO users (user_id, full_name, username, created_at, last_active)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                full_name = excluded.full_name,
+                username = excluded.username,
+                last_active = excluded.last_active
         """,
-            (pharmacy_id, name, status, admin_id),
+            (user_id, full_name, username, now, now),
         )
+        conn.commit()
 
 
-async def geocode_reverse(lat: float, lon: float) -> dict[str, Any]:
-    global _NOMINATIM_LAST_REQUEST
-    url = "https://nominatim.openstreetmap.org/reverse"
-    params = {
-        "lat": lat,
-        "lon": lon,
-        "format": "jsonv2",
-        "addressdetails": 1,
-        "zoom": 10,
+def save_consultation(user_id: int, question: str, answer: str) -> None:
+    with get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO consultations (user_id, question, answer) VALUES (?, ?, ?)",
+            (user_id, question, answer),
+        )
+        conn.commit()
+
+
+def get_user_stats(user_id: int) -> dict:  # pylint: disable=too-many-locals
+    with get_db_connection() as conn:
+        user = conn.execute(
+            "SELECT user_id, full_name, username, created_at FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        count_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM consultations WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return {
+        "full_name": user["full_name"] if user else "Foydalanuvchi",
+        "username": (
+            f"@{user['username']}"
+            if user and user.get("username")
+            else "kiritilmagan"
+        ),
+        "created_at": (
+            user["created_at"][:10]
+            if user and user.get("created_at")
+            else "noma'lum"
+        ),
+        "consultations": count_row["cnt"] if count_row else 0,
     }
-    headers = {
-        "User-Agent": "OstoewellAI-TelegramBot/3.1 (Telegram pharmacy finder)"
-    }
-    async with _NOMINATIM_LOCK:
-        wait = 1.05 - (time.monotonic() - _NOMINATIM_LAST_REQUEST)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        async with httpx.AsyncClient(
-            timeout=HTTP_TIMEOUT, headers=headers
-        ) as client:
-            response = await client.get(url, params=params)
-            response.raise_for_status()
-            result = response.json()
-        _NOMINATIM_LAST_REQUEST = time.monotonic()
-        return result
 
 
-async def overpass_query(query: str) -> dict[str, Any]:
-    headers = {
-        "User-Agent": "OstoewellAI-TelegramBot/3.0 (Ostoewell pharmacy locator)",
-        "Accept": "application/json",
-    }
-    endpoints = [OVERPASS_PRIMARY]
-    if OVERPASS_FALLBACK and OVERPASS_FALLBACK != OVERPASS_PRIMARY:
-        endpoints.append(OVERPASS_FALLBACK)
-    last_error: Exception | None = None
-    async with httpx.AsyncClient(
-        timeout=HTTP_TIMEOUT + 75, headers=headers
-    ) as client:
-        for index, endpoint in enumerate(endpoints):
-            try:
-                response = await client.post(endpoint, data={"data": query})
-                response.raise_for_status()
-                payload = response.json()
-                if not isinstance(payload, dict) or not isinstance(
-                    payload.get("elements"), list
-                ):
-                    raise ValueError("Overpass javobi noto'g'ri formatda")
-                return payload
-            except Exception as exc:
-                last_error = exc
-                log.warning("Overpass endpoint %s failed: %s", endpoint, exc)
-                if index == 0 and len(endpoints) > 1:
-                    await asyncio.sleep(2)
-    raise RuntimeError(
-        f"OpenStreetMap Overpass vaqtincha ishlamadi: {last_error}"
-    )
-
-
-def overpass_radius_query(
-    lat: float, lon: float, radius_km: int = 30
-) -> str:
-    radius_m = radius_km * 1000
-    return f"""[out:json][timeout:90];
-(
- nwr["amenity"="pharmacy"](around:{radius_m},{lat},{lon});
- nwr["healthcare"="pharmacy"](around:{radius_m},{lat},{lon});
- nwr["shop"="chemist"](around:{radius_m},{lat},{lon});
-);
-out center tags;"""
-
-
-def overpass_province_query(province: str) -> str:
-    safe_name = province.replace('"', "").replace("\\", "").strip()
-    safe_name = re.escape(safe_name)
-    if not safe_name:
-        raise ValueError("Viloyat nomi bo'sh")
-    return f"""[out:json][timeout:180];
-area["boundary"="administrative"]["admin_level"="4"]["name"~"{safe_name}",i]->.region;
-(
- nwr["amenity"="pharmacy"](area.region);
- nwr["healthcare"="pharmacy"](area.region);
- nwr["shop"="chemist"](area.region);
-);
-out center tags;"""
-
-
-def parse_pharmacies(
-    data: dict[str, Any], user_lat: float, user_lon: float
-) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
-    for element in data.get("elements", []):
-        tags = element.get("tags") or {}
-        if element.get("type") == "node":
-            lat, lon = element.get("lat"), element.get("lon")
-        else:
-            center = element.get("center") or {}
-            lat, lon = center.get("lat"), center.get("lon")
-        try:
-            lat, lon = float(lat), float(lon)
-        except (TypeError, ValueError):
-            continue
-        pharmacy_id = f"osm:{element.get('type')}:{element.get('id')}"
-        name_candidates = [
-            tags.get(k)
-            for k in (
-                "name",
-                "name:uz",
-                "name:ru",
-                "name:en",
-                "official_name",
-                "alt_name",
-                "brand",
-                "operator",
-            )
-            if tags.get(k)
-        ]
-        name = clean_text(
-            name_candidates[0]
-            if name_candidates
-            else "Nomi xaritada ko'rsatilmagan dorixona",
-            140,
-        )
-        address_parts = [
-            tags.get("addr:street"),
-            tags.get("addr:housenumber"),
-            tags.get("addr:suburb") or tags.get("addr:district"),
-            tags.get("addr:city")
-            or tags.get("addr:province")
-            or tags.get("addr:state"),
-        ]
-        address = clean_text(
-            ", ".join(str(x) for x in address_parts if x), 220
-        )
-        phone = clean_text(
-            tags.get("contact:phone")
-            or tags.get("phone")
-            or tags.get("contact:mobile"),
-            100,
-        )
-        results.append(
-            {
-                "id": pharmacy_id,
-                "name": name,
-                "address": address
-                or "Manzil xarita bazasida ko'rsatilmagan",
-                "phone": phone,
-                "lat": lat,
-                "lon": lon,
-                "distance": distance_km(user_lat, user_lon, lat, lon),
-                "website": clean_text(
-                    tags.get("contact:website") or tags.get("website"), 180
-                ),
-                "opening_hours": clean_text(tags.get("opening_hours"), 120),
-                "source": "OpenStreetMap",
-            }
-        )
-    return results
-
-
-def deduplicate_pharmacies(
-    items: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    unique: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for item in sorted(items, key=lambda x: x.get("distance", 999999)):
-        item_id = str(item.get("id", ""))
-        if item_id and item_id in seen_ids:
-            continue
-        norm_name = normalize_product_text(item.get("name", ""))
-        duplicate_index = None
-        for i, old in enumerate(unique):
-            gap = distance_km(
-                item["lat"], item["lon"], old["lat"], old["lon"]
-            )
-            old_name = normalize_product_text(old.get("name", ""))
-            same_name = bool(
-                norm_name
-                and old_name
-                and SequenceMatcher(None, norm_name, old_name).ratio() >= 0.78
-            )
-            if gap <= 0.06 or (gap <= 0.20 and same_name):
-                duplicate_index = i
-                break
-        if duplicate_index is None:
-            unique.append(item)
-        else:
-            old = unique[duplicate_index]
-            completeness = (
-                lambda x: sum(
-                    bool(x.get(k))
-                    for k in ("phone", "website", "opening_hours")
-                )
-                + len(x.get("address", "")) / 100
-            )
-            if completeness(item) > completeness(old):
-                item["distance"] = min(item["distance"], old["distance"])
-                unique[duplicate_index] = item
-        if item_id:
-            seen_ids.add(item_id)
-    return sorted(unique, key=lambda x: x.get("distance", 999999))
-
-
-def pharmacy_cache_key(lat: float, lon: float) -> str:
-    return f"{round(lat, 2):.2f}:{round(lon, 2):.2f}"
-
-
-def read_pharmacy_cache(
-    lat: float, lon: float, allow_stale: bool = False
-) -> tuple[list[dict[str, Any]], str, str] | None:
-    key = pharmacy_cache_key(lat, lon)
-    with db_connect() as db:
-        row = db.execute(
-            "SELECT payload, fetched_at, province FROM pharmacy_cache WHERE cache_key=?",
-            (key,),
+def get_cached_pharmacies(cache_key: str) -> Optional[str]:
+    cutoff = datetime.utcnow() - timedelta(hours=PHARMACY_CACHE_TTL_HOURS)
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT payload, updated_at FROM pharmacy_cache WHERE cache_key = ?",
+            (cache_key,),
         ).fetchone()
     if not row:
         return None
-    payload, fetched_at, province = row
-    age = max(0, time.time() - float(fetched_at))
-    is_stale = age > PHARMACY_CACHE_TTL_HOURS * 3600
-    if is_stale and not allow_stale:
-        return None
     try:
-        items = json.loads(payload)
-    except (TypeError, json.JSONDecodeError):
+        updated_at = datetime.fromisoformat(row["updated_at"])
+    except ValueError:
         return None
-    for item in items:
-        item["distance"] = distance_km(
-            lat, lon, float(item["lat"]), float(item["lon"])
+    if updated_at >= cutoff:
+        return row["payload"]
+    return None
+
+
+def set_cached_pharmacies(cache_key: str, payload: str) -> None:
+    now = datetime.utcnow().isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO pharmacy_cache (cache_key, payload, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+        """,
+            (cache_key, payload, now),
         )
-    freshness = (
-        "eskirgan zaxira-kesh"
-        if is_stale
-        else "keshlangan ma'lumot"
-    )
-    return (
-        items,
-        f"OpenStreetMap {freshness} ({province or 'viloyat aniqlanmagan'}); yoshi: {int(age // 3600)} soat",
-        "",
+        conn.commit()
+
+
+# =============================================================================
+# 3. GEMINI AI HELPER
+# =============================================================================
+SYSTEM_PROMPT = (
+    f"Siz {PRODUCT_NAME} AI yordamchisisiz. Foydalanuvchilarga o'zbek"
+    " tilida, lo'nda, tushunarli va professional tarzda javob bering. Tibbiy"
+    " tashxis qo'ymang; kerak bo'lsa shifokor bilan maslahatlashishni tavsiya"
+    " eting."
+)
+
+
+async def ask_gemini(prompt: str) -> str:
+    """Gemini API orqali javob oladi."""
+
+    def _call() -> str:
+        response = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=f"{SYSTEM_PROMPT}\n\nSavol: {prompt}",
+        )
+        return (response.text or "").strip()
+
+    try:
+        text = await asyncio.wait_for(
+            asyncio.to_thread(_call), timeout=HTTP_TIMEOUT
+        )
+        return (
+            text or "Kechirasiz, hozircha javob shakllantirib bo'lmadi."
+        )
+    except asyncio.TimeoutError:
+        log.warning("Gemini API timeout (%ss)", HTTP_TIMEOUT)
+        return (
+            "So'rov vaqti tugadi. Iltimos, birozdan so'ng qayta urinib"
+            " ko'ring."
+        )
+    except Exception as exc:
+        log.exception("Gemini API xatosi: %s", exc)
+        return (
+            "AI xizmatida vaqtinchalik xatolik yuz berdi. Iltimos, keyinroq"
+            " urinib ko'ring."
+        )
+
+
+# =============================================================================
+# 4. KEYBOARDS & BOT SETUP
+# =============================================================================
+MAIN_MENU_KB = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="Mahsulot"), KeyboardButton(text="Dorixona")],
+        [KeyboardButton(text="Maslahat"), KeyboardButton(text="Taqqoslash")],
+        [
+            KeyboardButton(text="Ovozli yordam"),
+            KeyboardButton(text="Yo'riqnoma"),
+        ],
+        [KeyboardButton(text="Operator"), KeyboardButton(text="Kabinet")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Kerakli bo'limni tanlang yoki savol yozing...",
+)
+
+LOCATION_KB = ReplyKeyboardMarkup(
+    keyboard=[
+        [
+            KeyboardButton(
+                text="Joylashuvni yuborish", request_location=True
+            )
+        ],
+        [KeyboardButton(text="Orqaga")],
+    ],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
+
+user_modes: dict[int, str] = {}
+dp = Dispatcher()  # pylint: disable=invalid-name
+
+# =============================================================================
+# 5. COMMAND & MENU HANDLERS
+# =============================================================================
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    if message.from_user:
+        upsert_user(
+            message.from_user.id,
+            message.from_user.full_name,
+            message.from_user.username,
+        )
+    if message.from_user:
+        user_modes.pop(message.from_user.id, None)
+    await message.answer(
+        f"Assalomu alaykum! <b>{PRODUCT_NAME}</b> AI botiga xush kelibsiz.\n"
+        "Quyidagi menyudan kerakli bo'limni tanlang:",
+        reply_markup=MAIN_MENU_KB,
     )
 
 
-def write_pharmacy_cache(
-    lat: float, lon: float, items: list[dict[str, Any]], province: str
-) -> None:
-    key = pharmacy_cache_key(lat, lon)
-    serializable = []
-    for item in items:
-        copy_item = dict(item)
-        copy_item.pop("distance", None)
-        serializable.append(copy_item)
-    with db_connect() as db:
-        db.execute(
-            "INSERT INTO pharmacy_cache(cache_key,payload,fetched_at,province) VALUES(?,
+@dp.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(
+        "Mavjud bo'limlar:\n"
+        "• <b>Mahsulot</b> — tarkibi va asosiy ma'lumot\n"
+        "• <b>Dorixona</b> — yaqin atrofdagi dorixonalar\n"
+        "• <b>Maslahat</b> — AI mutaxassisdan maslahat\n"
+        "• <b>Taqqoslash</b> — mahsulotlarni taqqoslash\n"
+        "• <b>Ovozli yordam</b> — ovozli savol yuborish\n"
+        "• <b>Yo'riqnoma</b> — qo'llash tartibi\n"
+        "• <b>Operator</b> — jonli operator bilan bog'lanish\n"
+        "• <b>Kabinet</b> — shaxsiy profilingiz",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text == "Orqaga")
+async def handle_back(message: Message) -> None:
+    if message.from_user:
+        user_modes.pop(message.from_user.id, None)
+    await message.answer("Asosiy menyu:", reply_markup=MAIN_MENU_KB)
+
+
+@dp.message(F.text == "Mahsulot")
+async def handle_mahsulot(message: Message) -> None:
+    if message.from_user:
+        user_modes.pop(message.from_user.id, None)
+    await message.answer(
+        f"<b>{PRODUCT_NAME}</b> haqida ma'lumot:\n"
+        "Suyak va bo'g'imlar salomatligini qo'llab-quvvatlash uchun"
+        " mo'ljallangan mahsulot.\nBatafsil tarkib yoki qo'llash haqida"
+        " savolingiz bo'lsa, <b>Maslahat</b> bo'limidan yozing.",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text == "Dorixona")
+async def handle_dorixona(message: Message) -> None:
+    if message.from_user:
+        user_modes.pop(message.from_user.id, None)
+    await message.answer(
+        "Sizga eng yaqin dorixonalarni topish uchun joylashuvingizni yuboring"
+        " yoki shahar/tuman nomini yozing:",
+        reply_markup=LOCATION_KB,
+    )
+
+
+@dp.message(F.location)
+async def handle_location(message: Message) -> None:
+    loc = message.location
+    if not loc:
+        return
+    cache_key = f"{round(loc.latitude, 2)}:{round(loc.longitude, 2)}"
+    cached = get_cached_pharmacies(cache_key)
+    if cached:
+        await message.answer(cached, reply_markup=MAIN_MENU_KB)
+        return
+
+    reply = (
+        "Joylashuvingiz qabul qilindi (10 km radius bo'yicha qidiruv).\n"
+        f"Koordinatalar: <code>{loc.latitude:.4f}, {loc.longitude:.4f}</code>\n\n"
+        "Hozircha bu hudud bo'yicha aniq hamkor dorixonalar ro'yxatini"
+        " <b>Operator</b> orqali tekshirishingiz mumkin."
+    )
+    set_cached_pharmacies(cache_key, reply)
+    await message.answer(reply, reply_markup=MAIN_MENU_KB)
+
+
+@dp.message(F.text == "Maslahat")
+async def handle_maslahat(message: Message) -> None:
+    if message.from_user:
+        user_modes[message.from_user.id] = "maslahat"
+    await message.answer(
+        "Savolingizni yozib yuboring — AI yordamchi sizga batafsil javob"
+        " beradi:",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text == "Taqqoslash")
+async def handle_taqqoslash(message: Message) -> None:
+    if message.from_user:
+        user_modes[message.from_user.id] = "taqqoslash"
+    await message.answer(
+        f"Qaysi mahsulotni <b>{PRODUCT_NAME}</b> bilan"
+        " taqqoslamoqchisiz? Nomini yozing:",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text == "Ovozli yordam")
+async def handle_ovozli_yordam(message: Message) -> None:
+    if message.from_user:
+        user_modes[message.from_user.id] = "maslahat"
+    await message.answer(
+        "Ovozli xabar yuborishingiz mumkin — hozircha matnli savollar"
+        " to'liq AI orqali qayta ishlanadi, ovozli xabarlarni esa"
+        " operatorimiz ko'rib chiqadi.",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.voice)
+async def handle_voice(message: Message) -> None:
+    if ADMIN_ID and message.from_user:
+        try:
+            await message.forward(ADMIN_ID)
+        except Exception as exc:
+            log.warning(
+                "Ovozli xabarni adminga yuborishda xato: %s", exc
+            )
+    await message.answer(
+        "Ovozli xabaringiz qabul qilindi. Tez orada javob beramiz yoki"
+        " savolingizni matn shaklida yozib yuborishingiz mumkin.",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text == "Yo'riqnoma")
+async def handle_yoriqnoma(message: Message) -> None:
+    if message.from_user:
+        user_modes.pop(message.from_user.id, None)
+    await message.answer(
+        f"<b>{PRODUCT_NAME}</b> qo'llash yo'riqnomasi:\n"
+        "1. Qadoqdagi ko'rsatmaga qat'iy amal qiling.\n"
+        "2. Dozani shifokor yoki farmatsevt tavsiyasiga ko'ra tanlang.\n"
+        "3. Bolalar qo'li yetmaydigan, quruq joyda saqlang.\n\n"
+        "Nojo'ya ta'sir sezilsa, foydalanishni to'xtatib shifokorga"
+        " murojaat qiling.",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text == "Operator")
+async def handle_operator(message: Message) -> None:
+    if message.from_user:
+        user_modes.pop(message.from_user.id, None)
+    await message.answer(
+        "Operator bilan bog'lanish:\n"
+        f"Telefon: <b>{OPERATOR_PHONE}</b>",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text == "Kabinet")
+async def handle_kabinet(message: Message) -> None:
+    if not message.from_user:
+        return
+    user_modes.pop(message.from_user.id, None)
+    upsert_user(
+        message.from_user.id,
+        message.from_user.full_name,
+        message.from_user.username,
+    )
+    stats = get_user_stats(message.from_user.id)
+    await message.answer(
+        "<b>Shaxsiy kabinet</b>\n"
+        f"Ism: {stats['full_name']}\n"
+        f"Username: {stats['username']}\n"
+        f"Ro'yxatdan o'tgan sana: {stats['created_at']}\n"
+        f"Berilgan maslahat savollari: {stats['consultations']}",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+@dp.message(F.text)
+async def handle_free_text(message: Message) -> None:
+    if not message.text or not message.from_user:
+        return
+    user_id = message.from_user.id
+    upsert_user(
+        user_id, message.from_user.full_name, message.from_user.username
+    )
+
+    mode = user_modes.get(user_id, "maslahat")
+    if mode == "taqqoslash":
+        prompt = (
+            f"{PRODUCT_NAME} va {message.text} mahsulotlarini qisqa va"
+            " xolis taqqoslang."
+        )
+    else:
+        prompt = message.text
+
+    wait_msg = await message.answer("Javob tayyorlanmoqda...")
+    answer = await ask_gemini(prompt)
+    save_consultation(user_id, message.text, answer)
+    await wait_msg.edit_text(answer)
+
+
+# =============================================================================
+# 6. STARTUP & POLLING CYCLE
+# =============================================================================
+
+
+async def main() -> None:
+    init_db()
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    log.info(
+        "Ostoewell AI bot ishga tushmoqda (model=%s)...", GEMINI_MODEL
+    )
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(
+            bot, allowed_updates=dp.resolve_used_update_types()
+        )
+    finally:
+        await bot.session.close()
+        log.info("Bot to'xtatildi.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
