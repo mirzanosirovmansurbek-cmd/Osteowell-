@@ -1,891 +1,141 @@
-"""Ostoewell AI Telegram bot. Separate from the existing Ostoewell Savdo bot."""
+"""Ostoewell AI Telegram bot - independent bot for @Osteowellbot."""
 from __future__ import annotations
 
-import asyncio
-import csv
-import html
-import json
-import logging
-import math
 import os
 import re
-import sqlite3
-import time
-from pathlib import Path
+import math
+import json
+import asyncio
+import logging
 from typing import Any
 
 import httpx
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-from telegram import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
-from telegram.constants import ChatAction, ParseMode
+from telegram import (
+    Update,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
+from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CommandHandler,
-    ContextTypes,
     MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
     filters,
 )
+from google import genai
+from google.genai import types
 
-load_dotenv()
+# ----------------------------- Configuration -----------------------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
+OPERATOR_PHONE = os.getenv("OPERATOR_PHONE", "+998 93 471 57 57").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "25"))
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN sozlanmagan. Railway Variables bo'limiga kiriting.")
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY sozlanmagan. Railway Variables bo'limiga kiriting.")
+try:
+    ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW else 0
+except ValueError:
+    raise RuntimeError("ADMIN_ID faqat raqamli Telegram user ID bo'lishi kerak.")
 
 logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 log = logging.getLogger("ostoewell_ai")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
-OPERATOR_PHONE = os.getenv("OPERATOR_PHONE", "+998 93 471 57 57")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-UZMAPS_API_KEY = os.getenv("UZMAPS_API_KEY", "").strip()
-DATABASE_PATH = os.getenv("DATABASE_PATH", "ostoewell_ai.sqlite3")
-PHARMACY_CSV = os.getenv("PHARMACY_CSV", "pharmacies.csv")
+# Gemini client is created once. All model calls use the async SDK interface.
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
-OVERPASS_URLS = [
-    x.strip()
-    for x in os.getenv(
-        "OVERPASS_URLS",
-        "https://overpass-api.de/api/interpreter,"
-        "https://overpass.kumi.systems/api/interpreter",
-    ).split(",")
-    if x.strip()
-]
-
-NOMINATIM_URL = "https://nominatim.openstreetmap.org"
-UZMAPS_URL = "https://uzmaps.uz"
-HTTP_TIMEOUT = 18.0
-MAX_HISTORY = 12
-
-MENU = ReplyKeyboardMarkup(
-    [
-        ["💊 Mahsulot", "🔎 Dorixona"],
-        ["🤖 Maslahat", "⚖️ Taqqoslash"],
-        ["🎙 Ovozli yordam", "📘 Yo‘riqnoma"],
-        ["👤 Kabinet", "☎️ Operator"],
-    ],
-    resize_keyboard=True,
-)
-
-PRODUCT_FACTS = """
-Mahsulot: WellNor Premium Quality Bone & Joint Support Formula
-(Ostoewell taqdimotida shunday nomlangan).
-
-Qadoq: 60 tabletka.
-Mahsulot shisha idishda; qopqoq ostida plomba mavjud.
-
-Bir tabletkadagi tarkib:
-- Calcium citrate 500 mg
-- Zinc citrate 15 mg
-- Vitamin D3 600 IU (15 mcg)
-- Vitamin K2 MK-7 45 mcg
-
-Taqdimotdan tiklangan qo‘llash ko‘rsatmasi:
-16 yoshdan boshlab kattalar ovqatdan keyin kuniga 1–2 tabletka.
-
-Taqdimotda qayd etilgan ehtiyot choralari:
-tarkibiy qismlarga allergiya, giperkalsemiya, buyrak yetishmovchiligi
-va D vitaminini ortiqcha qabul qilish holatlarida ehtiyot bo‘lish/qo‘llamaslik.
-Vitamin K2 warfarin bilan o‘zaro ta’sirlashishi mumkin.
-
-Nojo‘ya ta’sirlarning to‘liq ro‘yxati hozirgi ma’lumotlarda mavjud emas.
-Uni taxmin qilib yozma.
-
-Mahsulotni dori sifatida tashxis yoki davolash kafolati bilan taqdim etma.
-Tibbiy holat, homiladorlik/emizish, surunkali kasallik yoki dori qabul
-qilish bo‘lsa shifokor/farmatsevt bilan maslahatni tavsiya qil.
-
-Hech qachon “7 ta himoya plombasi” demagin.
-To‘g‘ri ifoda: “qopqoq ostida plomba mavjud”.
-Plastik idish bilan taqqoslab, asossiz sifat da’vosi qilma.
+PRODUCT_NAME = "WellNor Premium Quality Bone & Joint Support Formula"
+PRODUCT_INFO = """
+Mahsulot nomi: WellNor Premium Quality Bone & Joint Support Formula.
+Qadoq: 60 tabletka. Idish: shisha idish; qopqoq ostida plomba mavjud.
+Bir tabletkadagi tarkibi:
+- Calcium citrate — 500 mg
+- Zinc citrate — 15 mg
+- Vitamin D3 — 600 IU (15 mcg)
+- Vitamin K2 MK-7 — 45 mcg
+Taqdimotdagi qo'llash tartibi: 16 yoshdan boshlab kattalar ovqatdan keyin
+kuniga 1–2 tabletka qabul qiladi.
+Ehtiyot choralari: tarkibiy qismlarga allergiya, giperkalsemiya, buyrak
+yetishmovchiligi va D vitaminini ortiqcha qabul qilish holatlarida ehtiyot
+bo'lish kerak. Vitamin K2 warfarin bilan o'zaro ta'sirlashishi mumkin.
+Nojo'ya ta'sirlarning to'liq ro'yxati mavjud emas; taxminiy ro'yxat tuzma.
+Mahsulotni dori, tashxis yoki kasallikni davolash kafolati sifatida ko'rsatma.
+Homiladorlik, emizish, surunkali kasallik yoki dori qabul qilishda shifokor
+/farmatsevt bilan maslahat tavsiya qil.
 """.strip()
 
 SYSTEM_PROMPT = f"""
-Sen Ostoewell mahsuloti bo‘yicha o‘zbek tilida yordam beruvchi
-axborot botisan.
+Sen Ostoewell mahsuloti bo'yicha o'zbek tilida yordam beradigan AI yordamchisan.
+Muloyim, aniq va sodda javob ber. Faqat quyidagi tasdiqlangan mahsulot
+ma'lumotlariga tayan. Tarkib, miqdor yoki qo'llash tartibini o'zgartirma.
+Tibbiy tashxis qo'yma, kasallikni davolash yoki natijani kafolatlama.
+Nojo'ya ta'sirlar ro'yxati to'liq berilmagan bo'lsa, ularni to'qib chiqma.
+Dori bilan o'zaro ta'sir, homiladorlik, emizish, surunkali kasallik yoki
+shaxsiy davolanish savolida shifokor/farmatsevtga yo'naltir.
+Dorixona qidiruvi xaritada dorixona borligini bildiradi, Ostoewell zaxirasi
+borligini bildirmaydi. Zaxira alohida tasdiqlanmagan bo'lsa, bor deb aytma.
 
-Faqat quyidagi tasdiqlangan mahsulot faktlariga tayan:
-{PRODUCT_FACTS}
+TASDIQLANGAN MAHSULOT MA'LUMOTI:
+{PRODUCT_INFO}
+""".strip()
 
-Tibbiy tashxis qo‘yma, kasallikni davolaydi deb va’da berma,
-doza yoki tarkibni o‘zgartirma.
+# In-memory session data. It is intentionally not persisted to disk.
+chat_history: dict[int, list[dict[str, str]]] = {}
+memory_enabled: set[int] = set()
+awaiting_location: set[int] = set()
 
-Savol faktlardan tashqarida bo‘lsa, ma’lumot yetarli emasligini ayt.
-Shoshilinch alomatlarda tez yordam/shifokorga murojaat qilishni ayt.
-
-Javoblar sodda, aniq va ixcham bo‘lsin.
-Mahsulot borligini dorixona qidiruvi tasdiqlamaguncha va’da qilma.
-"""
-
-
-# ============================================================
-# MA'LUMOTLAR BAZASI
-# ============================================================
-
-def db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db() -> None:
-    with db() as c:
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                consent INTEGER DEFAULT 0,
-                created REAL,
-                province TEXT DEFAULT ''
-            )
-        """)
-
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                role TEXT,
-                content TEXT,
-                created REAL
-            )
-        """)
-
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS confirmed_stock (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                pharmacy_name TEXT,
-                address TEXT,
-                phone TEXT,
-                lat REAL,
-                lon REAL,
-                product TEXT DEFAULT 'Ostoewell',
-                status TEXT DEFAULT 'confirmed',
-                checked_at TEXT,
-                source TEXT
-            )
-        """)
-
-        c.execute("""
-            CREATE INDEX IF NOT EXISTS idx_history_user
-            ON history(user_id, id)
-        """)
-
-    load_confirmed_csv()
+MAIN_MENU = [
+    ["Mahsulot", "Dorixona"],
+    ["Maslahat", "Taqqoslash"],
+    ["Ovozli yordam", "Yo'riqnoma"],
+    ["Operator", "Kabinet"],
+]
 
 
-def load_confirmed_csv() -> None:
-    path = Path(PHARMACY_CSV)
-
-    if not path.exists():
-        return
-
-    try:
-        with db() as c, path.open(
-            "r", encoding="utf-8-sig", newline=""
-        ) as f:
-            reader = csv.DictReader(f)
-
-            for r in reader:
-                if (
-                    not r.get("pharmacy_name")
-                    or not r.get("lat")
-                    or not r.get("lon")
-                ):
-                    continue
-
-                c.execute(
-                    """
-                    INSERT INTO confirmed_stock(
-                        pharmacy_name, address, phone, lat, lon,
-                        product, status, checked_at, source
-                    )
-                    SELECT ?,?,?,?,?,?,?,?,?
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM confirmed_stock
-                        WHERE pharmacy_name=? AND address=?
-                    )
-                    """,
-                    (
-                        r.get("pharmacy_name"),
-                        r.get("address", ""),
-                        r.get("phone", ""),
-                        float(r["lat"]),
-                        float(r["lon"]),
-                        r.get("product", "Ostoewell"),
-                        r.get("status", "confirmed"),
-                        r.get("checked_at", ""),
-                        r.get("source", "CSV"),
-                        r.get("pharmacy_name"),
-                        r.get("address", ""),
-                    ),
-                )
-
-    except Exception:
-        log.exception("pharmacies.csv faylini o‘qishda xato")
+def main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(MAIN_MENU, resize_keyboard=True)
 
 
-def user_consent(user_id: int) -> bool:
-    with db() as c:
-        row = c.execute(
-            "SELECT consent FROM users WHERE user_id=?",
-            (user_id,),
-        ).fetchone()
-
-        return bool(row and row["consent"])
-
-
-def set_consent(user_id: int, value: bool) -> None:
-    with db() as c:
-        c.execute(
-            """
-            INSERT INTO users(user_id, consent, created)
-            VALUES(?,?,?)
-            ON CONFLICT(user_id)
-            DO UPDATE SET consent=excluded.consent
-            """,
-            (user_id, int(value), time.time()),
-        )
-
-        if not value:
-            c.execute(
-                "DELETE FROM history WHERE user_id=?",
-                (user_id,),
-            )
-
-
-def history_get(user_id: int) -> list[dict[str, str]]:
-    if not user_consent(user_id):
-        return []
-
-    with db() as c:
-        rows = c.execute(
-            """
-            SELECT role, content
-            FROM history
-            WHERE user_id=?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (user_id, MAX_HISTORY),
-        ).fetchall()
-
-    return [
-        {"role": r["role"], "content": r["content"]}
-        for r in reversed(rows)
-    ]
-
-
-def history_add(user_id: int, role: str, content: str) -> None:
-    if not user_consent(user_id):
-        return
-
-    with db() as c:
-        c.execute(
-            """
-            INSERT INTO history(user_id, role, content, created)
-            VALUES(?,?,?,?)
-            """,
-            (user_id, role, content[:6000], time.time()),
-        )
-
-
-# ============================================================
-# DORIXONA QIDIRUV MODULI
-# ============================================================
-
-def haversine_km(
-    lat1: float,
-    lon1: float,
-    lat2: float,
-    lon2: float,
-) -> float:
-    r = 6371.0088
-
-    p1 = math.radians(lat1)
-    p2 = math.radians(lat2)
+def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Return great-circle distance in kilometres."""
+    radius = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
-
-    a = (
-        math.sin(dp / 2) ** 2
-        + math.cos(p1)
-        * math.cos(p2)
-        * math.sin(dl / 2) ** 2
-    )
-
-    return 2 * r * math.asin(math.sqrt(a))
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * radius * math.asin(min(1.0, math.sqrt(a)))
 
 
-async def http_get_json(
-    url: str,
-    params: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
-    timeout: float = HTTP_TIMEOUT,
-) -> dict:
-    async with httpx.AsyncClient(
-        timeout=timeout,
-        follow_redirects=True,
-    ) as client:
-        response = await client.get(
-            url,
-            params=params,
-            headers=headers,
-        )
-        response.raise_for_status()
-        return response.json()
+def clean_text(value: Any, limit: int = 350) -> str:
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()[:limit]
 
 
-def looks_like_pharmacy(item: dict) -> bool:
-    categories = item.get("categories", []) or []
-
-    if isinstance(categories, list):
-        category_text = " ".join(map(str, categories))
-    else:
-        category_text = str(categories)
-
-    fields = [
-        item.get("name", ""),
-        item.get("name_alt", ""),
-        category_text,
-        item.get("map_category", ""),
-    ]
-
-    s = " ".join(map(str, fields)).lower()
-
-    keys = (
-        "pharmacy",
-        "apteka",
-        "аптек",
-        "dorix",
-        "dorih",
-        "drugstore",
-    )
-
-    return any(k in s for k in keys)
-
-
-def normalize_pharmacy(
-    item: dict,
-    distance: float,
-    source: str,
-) -> dict:
-    phones = item.get("phones") or []
-
-    if isinstance(phones, str):
-        phone = phones
-    elif phones:
-        phone = str(phones[0])
-    else:
-        phone = ""
-
-    return {
-        "name": (
-            item.get("name")
-            or item.get("name_alt")
-            or "Dorixona"
-        ),
-        "address": (
-            item.get("address")
-            or item.get("label")
-            or "Manzil xaritada ko‘rsatilgan"
-        ),
-        "phone": phone,
-        "lat": float(item["lat"]),
-        "lon": float(item["lon"]),
-        "distance": distance,
-        "source": source,
-    }
-
-
-def dedupe(items: list[dict]) -> list[dict]:
-    out: list[dict] = []
-    seen: set[str] = set()
-
-    for x in sorted(
-        items,
-        key=lambda z: z.get("distance", 99999),
-    ):
-        key = (
-            re.sub(
-                r"[^a-zа-я0-9]",
-                "",
-                x["name"].lower(),
-            )
-            + f"_{round(x['lat'], 3)}_{round(x['lon'], 3)}"
-        )
-
-        if key not in seen:
-            seen.add(key)
-            out.append(x)
-
-    return out
-
-
-async def uzmaps_pharmacies(
-    lat: float,
-    lon: float,
-    radius_km: float,
-) -> list[dict]:
-    """UzMaps v2 qidiruvi; natijalar radius bo‘yicha qayta tekshiriladi."""
-
-    if not UZMAPS_API_KEY:
-        return []
-
-    headers = {
-        "X-API-Key": UZMAPS_API_KEY,
-    }
-
-    queries = [
-        "dorixona",
-        "аптека",
-        "pharmacy",
-        "dorihona",
-        "fgntrf",
-    ]
-
-    found: list[dict] = []
-
-    for q in queries:
-        try:
-            data = await http_get_json(
-                f"{UZMAPS_URL}/api/v2/search/businesses",
-                {
-                    "q": q,
-                    "lat": lat,
-                    "lon": lon,
-                    "lang": "uz",
-                    "limit": 50,
-                },
-                headers,
-            )
-
-            for item in data.get("results", []):
-                ilat = item.get("lat")
-                ilon = item.get("lon")
-
-                if ilat is None or ilon is None:
-                    continue
-
-                dist = haversine_km(
-                    lat,
-                    lon,
-                    float(ilat),
-                    float(ilon),
-                )
-
-                if (
-                    dist <= radius_km
-                    and looks_like_pharmacy(item)
-                ):
-                    found.append(
-                        normalize_pharmacy(
-                            item,
-                            dist,
-                            "UzMaps",
-                        )
-                    )
-
-        except Exception as e:
-            log.warning("UzMaps q=%s: %s", q, e)
-
-    return dedupe(found)
-
-
-async def overpass_pharmacies(
-    lat: float,
-    lon: float,
-    radius_km: float,
-) -> list[dict]:
-    radius_m = int(radius_km * 1000)
-
-    query = f"""
-    [out:json][timeout:25];
-    (
-      node(around:{radius_m},{lat},{lon})[amenity=pharmacy];
-      way(around:{radius_m},{lat},{lon})[amenity=pharmacy];
-      relation(around:{radius_m},{lat},{lon})[amenity=pharmacy];
-      node(around:{radius_m},{lat},{lon})[healthcare=pharmacy];
-      way(around:{radius_m},{lat},{lon})[healthcare=pharmacy];
-    );
-    out center tags;
-    """
-
-    for endpoint in OVERPASS_URLS:
-        try:
-            async with httpx.AsyncClient(timeout=35) as client:
-                resp = await client.post(
-                    endpoint,
-                    data={"data": query},
-                    headers={
-                        "User-Agent": "OstoewellAI/1.0",
-                    },
-                )
-
-                resp.raise_for_status()
-                data = resp.json()
-
-            results = []
-
-            for el in data.get("elements", []):
-                tags = el.get("tags", {})
-                coords = el.get("center") or el
-
-                if (
-                    coords.get("lat") is None
-                    or coords.get("lon") is None
-                ):
-                    continue
-
-                d = haversine_km(
-                    lat,
-                    lon,
-                    float(coords["lat"]),
-                    float(coords["lon"]),
-                )
-
-                if d > radius_km:
-                    continue
-
-                results.append(
-                    {
-                        "name": (
-                            tags.get("name")
-                            or tags.get("name:ru")
-                            or "Nomsiz dorixona"
-                        ),
-                        "address": ", ".join(
-                            x
-                            for x in [
-                                tags.get("addr:street"),
-                                tags.get("addr:housenumber"),
-                                tags.get("addr:city"),
-                            ]
-                            if x
-                        ) or "Manzil to‘liq kiritilmagan",
-                        "phone": (
-                            tags.get("phone")
-                            or tags.get("contact:phone")
-                            or ""
-                        ),
-                        "lat": float(coords["lat"]),
-                        "lon": float(coords["lon"]),
-                        "distance": d,
-                        "source": "OpenStreetMap",
-                    }
-                )
-
-            return dedupe(results)
-
-        except Exception as e:
-            log.warning(
-                "Overpass endpoint failed %s: %s",
-                endpoint,
-                e,
-            )
-
-    return []
-
-
-async def detect_province(
-    lat: float,
-    lon: float,
-) -> tuple[str, str]:
-    """Viloyat nomi va OSM area ID ni aniqlash."""
-
+async def gemini_text(prompt: str, history: list[dict[str, str]] | None = None) -> str:
+    """Generate a text answer with Gemini; return clear errors to caller."""
+    contents: list[types.Content] = []
+    if history:
+        for item in history[-10:]:
+            role = "model" if item.get("role") == "model" else "user"
+            text = item.get("text", "")
+            if text:
+                contents.append(types.Content(role=role, parts=[types.Part(text=text)]))
+    contents.append(types.Content(role="user", parts=[types.Part(text=prompt)]))
     try:
-        data = await http_get_json(
-            f"{NOMINATIM_URL}/reverse",
-            {
-                "lat": lat,
-                "lon": lon,
-                "format": "jsonv2",
-                "zoom": 5,
-                "addressdetails": 1,
-            },
-            {
-                "User-Agent": "OstoewellAI/1.0 (pharmacy locator)",
-            },
-        )
-
-        addr = data.get("address", {})
-
-        province = (
-            addr.get("state")
-            or addr.get("province")
-            or addr.get("region")
-            or ""
-        )
-
-        if province:
-            search = await http_get_json(
-                f"{NOMINATIM_URL}/search",
-                {
-                    "q": f"{province}, Uzbekistan",
-                    "format": "jsonv2",
-                    "limit": 5,
-                    "addressdetails": 1,
-                },
-                {
-                    "User-Agent": "OstoewellAI/1.0 (pharmacy locator)",
-                },
-            )
-
-            for item in search:
-                if (
-                    item.get("osm_type") == "relation"
-                    and item.get("osm_id")
-                ):
-                    area_id = 3600000000 + int(item["osm_id"])
-                    return province, str(area_id)
-
-        return province or "Aniqlanmadi", ""
-
-    except Exception as e:
-        log.warning(
-            "Viloyatni aniqlash xatosi: %s",
-            e,
-        )
-        return "Aniqlanmadi", ""
-
-
-async def overpass_province(
-    lat: float,
-    lon: float,
-) -> tuple[list[dict], str]:
-    province, area_id = await detect_province(lat, lon)
-
-    if not area_id:
-        return [], province
-
-    query = f"""
-    [out:json][timeout:60];
-    area({area_id})->.searchArea;
-    (
-      node(area.searchArea)[amenity=pharmacy];
-      way(area.searchArea)[amenity=pharmacy];
-      relation(area.searchArea)[amenity=pharmacy];
-      node(area.searchArea)[healthcare=pharmacy];
-      way(area.searchArea)[healthcare=pharmacy];
-    );
-    out center tags;
-    """
-
-    for endpoint in OVERPASS_URLS:
-        try:
-            async with httpx.AsyncClient(timeout=70) as client:
-                resp = await client.post(
-                    endpoint,
-                    data={"data": query},
-                    headers={
-                        "User-Agent": "OstoewellAI/1.0",
-                    },
-                )
-
-                resp.raise_for_status()
-                data = resp.json()
-
-            results = []
-
-            for el in data.get("elements", []):
-                tags = el.get("tags", {})
-                p = el.get("center") or el
-
-                if (
-                    p.get("lat") is None
-                    or p.get("lon") is None
-                ):
-                    continue
-
-                d = haversine_km(
-                    lat,
-                    lon,
-                    float(p["lat"]),
-                    float(p["lon"]),
-                )
-
-                results.append(
-                    {
-                        "name": (
-                            tags.get("name")
-                            or tags.get("name:ru")
-                            or "Nomsiz dorixona"
-                        ),
-                        "address": ", ".join(
-                            x
-                            for x in [
-                                tags.get("addr:street"),
-                                tags.get("addr:housenumber"),
-                                tags.get("addr:city"),
-                            ]
-                            if x
-                        ) or province,
-                        "phone": (
-                            tags.get("phone")
-                            or tags.get("contact:phone")
-                            or ""
-                        ),
-                        "lat": float(p["lat"]),
-                        "lon": float(p["lon"]),
-                        "distance": d,
-                        "source": "OpenStreetMap",
-                    }
-                )
-
-            return dedupe(results), province
-
-        except Exception as e:
-            log.warning(
-                "Viloyat Overpass xatosi: %s",
-                e,
-            )
-
-    return [], province
-
-
-async def search_pharmacies(    lat: float,
-    lon: float,
-) -> tuple[list[dict], str]:
-    """
-    10 km -> 30 km -> viloyat bo‘yicha qidiruv.
-    UzMaps va OpenStreetMap manbalaridan foydalanadi.
-    """
-    for radius in (10, 30):
-        a, b = await asyncio.gather(
-            uzmaps_pharmacies(lat, lon, radius),
-            overpass_pharmacies(lat, lon, radius),
-        )
-
-        combined = dedupe(a + b)
-
-        if combined:
-            return (
-                sorted(combined, key=lambda x: x["distance"]),
-                f"{radius} km radius",
-            )
-
-    local, province = await overpass_province(lat, lon)
-
-    return (
-        sorted(local, key=lambda x: x["distance"]),
-        f"{province} viloyati bo‘yicha" if local else province,
-    )
-
-
-async def send_pharmacy_results(
-    update: Update,
-    lat: float,
-    lon: float,
-) -> None:
-    msg = update.effective_message
-
-    await msg.reply_text(
-        "🔎 Dorixonalarni qidiryapman. Biroz kuting..."
-    )
-
-    places, scope = await search_pharmacies(lat, lon)
-    confirmed = confirmed_stock_near(lat, lon)
-
-    if not places:
-        await msg.reply_text(
-            "Hozircha xarita manbalaridan dorixona topilmadi. "
-            "Keyinroq qayta urinib ko‘ring yoki operatorga murojaat qiling: "
-            + OPERATOR_PHONE
-        )
-        return
-
-    lines = [
-        f"📍 Qidiruv: {scope}",
-        f"Topilgan dorixonalar: {len(places)} ta",
-        "",
-    ]
-
-    for i, p in enumerate(places[:15], 1):
-        lines.append(f"{i}. <b>{html.escape(p['name'])}</b>")
-        lines.append(
-            f"📏 {p['distance']:.1f} km | "
-            f"{html.escape(p['address'])}"
-        )
-
-        if p.get("phone"):
-            lines.append(f"☎️ {html.escape(p['phone'])}")
-
-        lines.append(
-            f"<a href=\"{maps_link(p['lat'], p['lon'])}\">"
-            "Xaritada ochish</a>"
-        )
-        lines.append(
-            f"<i>Manba: {html.escape(p['source'])}. "
-            "Ostoewell mavjudligi tasdiqlanmagan.</i>"
-        )
-        lines.append("")
-
-    confirmed_near = [
-        x for x in confirmed if x["distance"] <= 30
-    ]
-
-    lines.append(
-        "💊 <b>Ostoewell mavjudligi tasdiqlangan dorixonalar:</b>"
-    )
-
-    if confirmed_near:
-        for p in confirmed_near[:10]:
-            lines.append(
-                f"• {html.escape(p['name'])} — "
-                f"{p['distance']:.1f} km"
-            )
-            lines.append(html.escape(p["address"] or ""))
-
-            if p.get("phone"):
-                lines.append(f"☎️ {html.escape(p['phone'])}")
-
-            if p.get("checked_at"):
-                lines.append(
-                    f"Tekshirilgan sana: {html.escape(p['checked_at'])}"
-                )
-    else:
-        lines.append(
-            "Hozircha yaqin atrofda mahsulot borligi tasdiqlangan "
-            "dorixona topilmadi."
-        )
-
-    await msg.reply_text(
-        "\n".join(lines),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
-
-
-# ============================================================
-# GEMINI AI
-# ============================================================
-
-async def gemini_text(user_id: int, prompt: str) -> str:
-    if not GEMINI_API_KEY:
-        return "Gemini API kaliti sozlanmagan."
-
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    contents = []
-
-    for item in history_get(user_id):
-        contents.append(
-            types.Content(
-                role="user" if item["role"] == "user" else "model",
-                parts=[types.Part.from_text(text=item["content"])],
-            )
-        )
-
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=prompt)],
-        )
-    )
-
-    try:
-        response = await asyncio.to_thread(
-            client.models.generate_content,
+        response = await gemini_client.aio.models.generate_content(
             model=GEMINI_MODEL,
             contents=contents,
             config=types.GenerateContentConfig(
@@ -894,321 +144,463 @@ async def gemini_text(user_id: int, prompt: str) -> str:
                 max_output_tokens=900,
             ),
         )
-
-        answer = (response.text or "Javob tayyorlab bo‘lmadi.").strip()
-
-        history_add(user_id, "user", prompt)
-        history_add(user_id, "model", answer)
-
+        answer = (response.text or "").strip()
+        if not answer:
+            raise RuntimeError("Gemini bo'sh javob qaytardi.")
         return answer
-
-    except Exception:
-        log.exception("Gemini API xatosi")
-        return "AI xizmatida xatolik yuz berdi. Keyinroq urinib ko‘ring."
-
-
-# ============================================================
-# TELEGRAM BUYRUQLARI
-# ============================================================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(
-        "Assalomu alaykum! Ostoewell AI yordamchisiga xush kelibsiz.\n\n"
-        "Mahsulot haqida ma’lumot olish, savol berish va "
-        "yaqin dorixonalarni qidirish mumkin.\n"
-        "GPS faqat sizning roziligingiz bilan olinadi.",
-        reply_markup=MENU,
-    )
+    except Exception as exc:
+        log.exception("Gemini text request failed: %s", exc)
+        raise RuntimeError(f"Gemini API xatosi: {type(exc).__name__}: {exc}") from exc
 
 
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(
-        "Menyudan kerakli bo‘limni tanlang.\n"
-        "/memory_on — suhbat xotirasini yoqish\n"
-        "/memory_off — xotirani o‘chirish\n"
-        "/forget — suhbat tarixini tozalash\n"
-        "/location_help — dorixona qidiruvi\n"
-        f"Operator: {OPERATOR_PHONE}",
-        reply_markup=MENU,
-    )
-
-
-async def memory_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    set_consent(update.effective_user.id, True)
-    await update.effective_message.reply_text(
-        "Suhbat xotirasi yoqildi. /memory_off bilan o‘chirishingiz mumkin."
-    )
-
-
-async def memory_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    set_consent(update.effective_user.id, False)
-    await update.effective_message.reply_text(
-        "Suhbat xotirasi o‘chirildi va saqlangan tarix tozalandi."
-    )
-
-
-async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    with db() as c:
-        c.execute(
-            "DELETE FROM history WHERE user_id=?",
-            (update.effective_user.id,),
-        )
-    await update.effective_message.reply_text(
-        "Suhbat tarixingiz tozalandi."
-    )
-
-
-async def location_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = ReplyKeyboardMarkup(
-        [
-            [
-                KeyboardButton(
-                    "📍 Joylashuvimni yuborish",
-                    request_location=True,
-                )
-            ],
-            ["Bekor qilish"],
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-    await update.effective_message.reply_text(
-        "Dorixona qidirish uchun joylashuvingizni yuboring. "
-        "Bu faqat tugmani bosganingizda amalga oshadi.",
-        reply_markup=keyboard,
-    )
-
-
-async def product_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(PRODUCT_FACTS, reply_markup=MENU)
-
-
-async def operator(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(
-        f"☎️ Operator: {OPERATOR_PHONE}",
-        reply_markup=MENU,
-    )
-
-
-async def cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    enabled = user_consent(update.effective_user.id)
-    status = "yoqilgan" if enabled else "o‘chirilgan"
-
-    await update.effective_message.reply_text(
-        f"👤 Kabinet\nSuhbat xotirasi: {status}\n"
-        "/memory_on yoki /memory_off",
-        reply_markup=MENU,
-    )
-
-
-async def instructions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(
-        "📘 Taqdimotdagi ko‘rsatma: 16 yoshdan boshlab "
-        "ovqatdan keyin kuniga 1–2 tabletka. "
-        "Bu shaxsiy tibbiy tavsiya emas. "
-        "Warfarin qabul qilayotganlar K2 sababli shifokor bilan "
-        "maslahatlashishi kerak.",
-        reply_markup=MENU,
-    )
-
-
-# ============================================================
-# XABARLARNI QAYTA ISHLASH
-# ============================================================
-
-async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    loc = update.effective_message.location
-
-    if not loc:
-        return
-
-    await send_pharmacy_results(
-        update,
-        loc.latitude,
-        loc.longitude,
-    )
-
-
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (update.effective_message.text or "").strip()
-
-    if text == "Bekor qilish":
-        await update.effective_message.reply_text(
-            "Bekor qilindi.",
-            reply_markup=MENU,
-        )
-    elif text == "🔎 Dorixona":
-        await location_help(update, context)
-    elif text == "💊 Mahsulot":
-        await product_info(update, context)
-    elif text == "☎️ Operator":
-        await operator(update, context)
-    elif text == "👤 Kabinet":
-        await cabinet(update, context)
-    elif text == "📘 Yo‘riqnoma":
-        await instructions(update, context)
-    elif text == "🎙 Ovozli yordam":
-        await update.effective_message.reply_text(
-            "Ovozli xabar yuboring."
-        )
-    elif text in ("🤖 Maslahat", "⚖️ Taqqoslash"):
-        await update.effective_message.reply_text(
-            "Savolingizni yozing."
-        )
-    else:
-        await update.effective_chat.send_action(ChatAction.TYPING)
-        answer = await gemini_text(update.effective_user.id, text)
-        await update.effective_message.reply_text(answer, reply_markup=MENU)
-
-
-async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not GEMINI_API_KEY:
-        await update.effective_message.reply_text(
-            "Ovozli AI xizmati sozlanmagan."
-        )
-        return
-
+async def gemini_audio_transcription(audio_bytes: bytes, mime_type: str) -> str:
+    """Transcribe Telegram voice/audio using Gemini inline audio input."""
     try:
-        voice = update.effective_message.voice
-        tg_file = await context.bot.get_file(voice.file_id)
-        audio = await tg_file.download_as_bytearray()
-
-        client = genai.Client(api_key=GEMINI_API_KEY)
-
-        result = await asyncio.to_thread(
-            client.models.generate_content,
+        response = await gemini_client.aio.models.generate_content(
             model=GEMINI_MODEL,
             contents=[
                 types.Content(
                     role="user",
                     parts=[
-                        types.Part.from_text(
-                            text="Audio xabarni matnga ko‘chir."
-                        ),
-                        types.Part.from_bytes(
-                            data=bytes(audio),
-                            mime_type="audio/ogg",
-                        ),
+                        types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                        types.Part(text="Ushbu audio xabarni matnga aynan ko'chir. Faqat transkripsiyani qaytar."),
                     ],
                 )
             ],
+            config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=1200),
         )
-
-        transcript = (result.text or "").strip()
-
+        transcript = (response.text or "").strip()
         if not transcript:
-            await update.effective_message.reply_text(
-                "Ovozdan matn ajratilmadi."
-            )
-            return
+            raise RuntimeError("Audio transkripsiyasi bo'sh qaytdi.")
+        return transcript
+    except Exception as exc:
+        log.exception("Gemini audio request failed: %s", exc)
+        raise RuntimeError(f"Ovozli xabarni Gemini qayta ishlay olmadi: {type(exc).__name__}: {exc}") from exc
 
-        await update.effective_message.reply_text(
-            "📝 " + transcript
+
+async def geocode_reverse(lat: float, lon: float) -> dict[str, Any]:
+    url = "https://nominatim.openstreetmap.org/reverse"
+    params = {"lat": lat, "lon": lon, "format": "jsonv2", "addressdetails": 1}
+    headers = {"User-Agent": "OstoewellAI-TelegramBot/1.0 (contact: operator)"}
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=headers) as client:
+        response = await client.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+
+
+async def overpass_query(query: str) -> dict[str, Any]:
+    endpoints = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    ]
+    last_error: Exception | None = None
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT + 15) as client:
+        for endpoint in endpoints:
+            try:
+                response = await client.post(endpoint, data={"data": query})
+                response.raise_for_status()
+                return response.json()
+            except Exception as exc:
+                last_error = exc
+                log.warning("Overpass endpoint failed (%s): %s", endpoint, exc)
+    raise RuntimeError(f"OpenStreetMap qidiruvi vaqtincha ishlamadi: {last_error}")
+
+
+PHARMACY_FILTER = 'nwr["amenity"="pharmacy"]'
+
+
+def overpass_radius_query(lat: float, lon: float, radius_km: int) -> str:
+    radius_m = radius_km * 1000
+    return f"""[out:json][timeout:25];
+({PHARMACY_FILTER}(around:{radius_m},{lat},{lon}););
+out center tags;"""
+
+
+def overpass_province_query(province: str) -> str:
+    safe_name = province.replace('\\', '').replace('"', '')[:100]
+    return f"""[out:json][timeout:50];
+area["name"="{safe_name}"]["boundary"="administrative"]->.searchArea;
+(
+  nwr["amenity"="pharmacy"](area.searchArea);
+);
+out center tags;"""
+
+
+def parse_pharmacies(data: dict[str, Any], user_lat: float, user_lon: float) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for element in data.get("elements", []):
+        tags = element.get("tags") or {}
+        if element.get("type") == "node":
+            lat, lon = element.get("lat"), element.get("lon")
+        else:
+            center = element.get("center") or {}
+            lat, lon = center.get("lat"), center.get("lon")
+        if lat is None or lon is None:
+            continue
+        lat, lon = float(lat), float(lon)
+        name = clean_text(tags.get("name") or tags.get("name:uz") or "Nomi ko'rsatilmagan dorixona", 120)
+        address_parts = [
+            tags.get("addr:street"), tags.get("addr:housenumber"),
+            tags.get("addr:city") or tags.get("addr:suburb") or tags.get("addr:district"),
+        ]
+        address = clean_text(", ".join(str(x) for x in address_parts if x), 180)
+        phone = clean_text(tags.get("contact:phone") or tags.get("phone"), 80)
+        results.append({
+            "id": f"{element.get('type')}:{element.get('id')}",
+            "name": name,
+            "address": address or "Manzil xaritada to'liq ko'rsatilmagan",
+            "phone": phone,
+            "lat": lat,
+            "lon": lon,
+            "distance": distance_km(user_lat, user_lon, lat, lon),
+        })
+    return results
+
+
+def deduplicate_pharmacies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    unique: dict[str, dict[str, Any]] = {}
+    for item in items:
+        key = item.get("id") or (
+            clean_text(item.get("name", "")).lower(),
+            round(float(item["lat"]), 4), round(float(item["lon"]), 4),
         )
-
-        answer = await gemini_text(
-            update.effective_user.id,
-            transcript,
-        )
-
-        await update.effective_message.reply_text(answer)
-
-    except Exception:
-        log.exception("Ovozli xabar xatosi")
-        await update.effective_message.reply_text(
-            "Ovozli xabarni qayta ishlashda xatolik yuz berdi."
-        )
+        unique[str(key)] = item
+    return sorted(unique.values(), key=lambda x: x.get("distance", 999999))
 
 
-# ============================================================
-# ADMIN BUYRUG‘I
-# ============================================================
+async def search_pharmacies(lat: float, lon: float) -> tuple[list[dict[str, Any]], str, str]:
+    """Search 10 km, then 30 km, then the reverse-geocoded province."""
+    for radius in (10, 30):
+        data = await overpass_query(overpass_radius_query(lat, lon, radius))
+        found = deduplicate_pharmacies(parse_pharmacies(data, lat, lon))
+        if found:
+            return found, f"{radius} km radius", ""
 
-async def admin_add_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not ADMIN_ID or update.effective_user.id != ADMIN_ID:
-        await update.effective_message.reply_text(
-            "Bu buyruq faqat administrator uchun."
-        )
-        return
-
-    raw = " ".join(context.args)
-    parts = [x.strip() for x in raw.split("|")]
-
-    if len(parts) < 5:
-        await update.effective_message.reply_text(
-            "/addstock nom|manzil|telefon|latitude|longitude|sana|manba"
-        )
-        return
-
-    try:
-        with db() as c:
-            c.execute(
-                """
-                INSERT INTO confirmed_stock(
-                    pharmacy_name, address, phone, lat, lon,
-                    status, checked_at, source
-                )
-                VALUES(?,?,?,?,?,?,?,?)
-                """,
-                (
-                    parts[0],
-                    parts[1],
-                    parts[2],
-                    float(parts[3]),
-                    float(parts[4]),
-                    "confirmed",
-                    parts[5] if len(parts) > 5 else time.strftime("%Y-%m-%d"),
-                    parts[6] if len(parts) > 6 else "Admin tasdig‘i",
-                ),
-            )
-
-        await update.effective_message.reply_text(
-            "Tasdiqlangan dorixona qo‘shildi."
-        )
-
-    except Exception as e:
-        await update.effective_message.reply_text(
-            "Xato: " + str(e)
-        )
-
-
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    log.exception("Telegram handler xatosi", exc_info=context.error)
-
-
-# ============================================================
-# ISHGA TUSHIRISH
-# ============================================================
-
-def main():
-    if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN kiritilmagan.")
-
-    init_db()
-
-    app = Application.builder().token(BOT_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("memory_on", memory_on))
-    app.add_handler(CommandHandler("memory_off", memory_off))
-    app.add_handler(CommandHandler("forget", forget))
-    app.add_handler(CommandHandler("location_help", location_help))
-    app.add_handler(CommandHandler("addstock", admin_add_stock))
-
-    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
-    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-
-    app.add_error_handler(error_handler)
-
-    log.info("Ostoewell AI bot ishga tushmoqda.")
-
-    app.run_polling(
-        drop_pending_updates=True,
-        allowed_updates=Update.ALL_TYPES,
+    reverse = await geocode_reverse(lat, lon)
+    address = reverse.get("address") or {}
+    province = (
+        address.get("state") or address.get("province") or
+        address.get("region") or address.get("state_district")
     )
+    if not province:
+        return [], "Viloyat aniqlanmadi", "GPS bo'yicha viloyat nomini aniqlab bo'lmadi."
+    data = await overpass_query(overpass_province_query(str(province)))
+    found = deduplicate_pharmacies(parse_pharmacies(data, lat, lon))
+    return found, f"{province} viloyati bo'yicha", ""
+
+
+async def send_pharmacy_results(update: Update, lat: float, lon: float) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    await message.reply_text("Joylashuvingiz bo'yicha dorixonalarni qidiryapman. Biroz kuting...")
+    try:
+        pharmacies, scope, note = await search_pharmacies(lat, lon)
+    except Exception as exc:
+        log.exception("Pharmacy search failed: %s", exc)
+        await message.reply_text(
+            "Hozir dorixona xaritasi xizmatiga ulanib bo'lmadi. Keyinroq qayta urinib ko'ring.\n"
+            "Bu xato Gemini xizmatidan alohida."
+        )
+        return
+    if not pharmacies:
+        await message.reply_text(note or "Ko'rsatilgan hududda xaritadan dorixona topilmadi.")
+        return
+    lines = [
+        f"Dorixonalar topildi: {len(pharmacies)} ta. Qidiruv: {scope}.",
+        "\nEslatma: xaritada dorixona borligi Ostoewell mahsuloti zaxirada borligini tasdiqlamaydi.",
+    ]
+    for index, pharmacy in enumerate(pharmacies[:15], start=1):
+        map_url = f"https://www.google.com/maps?q={pharmacy['lat']},{pharmacy['lon']}"
+        lines.append(
+            f"\n{index}. {pharmacy['name']}\n"
+            f"Manzil: {pharmacy['address']}\n"
+            f"Masofa: {pharmacy['distance']:.1f} km\n"
+            f"Telefon: {pharmacy['phone'] or 'Xaritada ko’rsatilmagan'}\n"
+            f"Xarita: {map_url}"
+        )
+    text = "\n".join(lines)
+    # Telegram message size limit is 4096 characters.
+    for start in range(0, len(text), 3900):
+        await message.reply_text(text[start:start + 3900], disable_web_page_preview=True)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+    await update.effective_message.reply_text(
+        f"Assalomu alaykum, {user.first_name or 'hurmatli foydalanuvchi'}!\n\n"
+        "Men Ostoewell mahsuloti bo'yicha ma'lumot beruvchi AI yordamchiman.\n"
+        "Kerakli bo'limni tanlang:",
+        reply_markup=main_keyboard(),
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "Buyruqlar:\n/start — bosh menyu\n/help — yordam\n"
+            "/memory_on — suhbat xotirasiga rozilik\n"
+            "/memory_off — xotirani o'chirish\n"
+            "/forget — saqlangan suhbat kontekstini tozalash\n"
+            "/gemini_test — Gemini ulanishini tekshirish\n"
+            "/addstock — admin uchun zaxira qaydi",
+            reply_markup=main_keyboard(),
+        )
+
+
+async def memory_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+    memory_enabled.add(user.id)
+    chat_history.setdefault(user.id, [])
+    await update.effective_message.reply_text(
+        "Suhbat xotirasi yoqildi. Oxirgi suhbat konteksti faqat bot ishlayotgan vaqtida saqlanadi. "
+        "Maxfiy yoki tibbiy ma'lumotlarni yubormaslikni tavsiya qilaman."
+    )
+
+
+async def memory_off(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+    memory_enabled.discard(user.id)
+    chat_history.pop(user.id, None)
+    await update.effective_message.reply_text("Suhbat xotirasi o'chirildi va joriy kontekst tozalandi.")
+
+
+async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.effective_message:
+        return
+    chat_history.pop(user.id, None)
+    await update.effective_message.reply_text("Suhbat konteksti tozalandi.")
+
+
+async def gemini_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_message:
+        return
+    await update.effective_message.reply_text("Gemini ulanishini tekshiryapman...")
+    try:
+        answer = await gemini_text("Faqat 'Gemini ishlayapti' deb javob ber.")
+        await update.effective_message.reply_text(f"Ulanish muvaffaqiyatli.\n{answer}")
+    except Exception as exc:
+        await update.effective_message.reply_text(
+            "Gemini bilan aloqa o'rnatilmadi. Railway logidagi xato tafsiloti:\n"
+            f"{str(exc)[:1200]}"
+        )
+
+
+async def request_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return
+    awaiting_location.add(user.id)
+    keyboard = ReplyKeyboardMarkup(
+        [[KeyboardButton("📍 Joylashuvimni yuborish", request_location=True)], ["Bekor qilish"]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+    await message.reply_text(
+        "Dorixonalarni qidirish uchun GPS joylashuvingiz kerak. Joylashuv yuborish ixtiyoriy. "
+        "Rozilik bersangiz, pastdagi tugmani bosing.",
+        reply_markup=keyboard,
+    )
+
+
+async def location_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message or not message.location:
+        return
+    if user.id not in awaiting_location:
+        await message.reply_text("Avval Dorixona bo'limini tanlab, joylashuv yuborishga rozilik bering.", reply_markup=main_keyboard())
+        return
+    awaiting_location.discard(user.id)
+    await message.reply_text("Joylashuv qabul qilindi.", reply_markup=ReplyKeyboardRemove())
+    await send_pharmacy_results(update, message.location.latitude, message.location.longitude)
+    await message.reply_text("Bosh menyu:", reply_markup=main_keyboard())
+
+
+async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    voice = message.voice or message.audio
+    if not voice:
+        return
+    await message.chat.send_action(ChatAction.TYPING)
+    try:
+        telegram_file = await context.bot.get_file(voice.file_id)
+        audio_bytes = bytes(await telegram_file.download_as_bytearray())
+        mime_type = voice.mime_type or ("audio/ogg" if message.voice else "audio/mpeg")
+        transcript = await gemini_audio_transcription(audio_bytes, mime_type)
+        history = chat_history.get(user.id, []) if user.id in memory_enabled else []
+        answer = await gemini_text(transcript, history)
+        if user.id in memory_enabled:
+            history.extend([
+                {"role": "user", "text": transcript},
+                {"role": "model", "text": answer},
+            ])
+            chat_history[user.id] = history[-MAX_HISTORY:]
+        await message.reply_text(f"🎙 Tanilgan matn: {transcript}\n\n{answer}", reply_markup=main_keyboard())
+    except Exception as exc:
+        log.exception("Voice handler failed: %s", exc)
+        await message.reply_text(f"Ovozli xabarni qayta ishlashda xato: {str(exc)[:900]}", reply_markup=main_keyboard())
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not message.text or not user:
+        return
+    text = message.text.strip()
+
+    if text == "Bekor qilish":
+        awaiting_location.discard(user.id)
+        await message.reply_text("Bekor qilindi.", reply_markup=main_keyboard())
+        return
+    if user.id in awaiting_location:
+        await message.reply_text("Joylashuv yuborish uchun GPS tugmasini bosing yoki 'Bekor qilish'ni tanlang.")
+        return
+
+    if text == "Mahsulot":
+        await message.reply_text(PRODUCT_INFO, reply_markup=main_keyboard())
+        return
+    if text == "Dorixona":
+        await request_location(update, context)
+        return
+    if text == "Maslahat":
+        await message.reply_text("Savolingizni yozing. Javobni tasdiqlangan mahsulot ma'lumotlari doirasida beraman.", reply_markup=main_keyboard())
+        return
+    if text == "Taqqoslash":
+        await message.reply_text(
+            "Qaysi mahsulot yoki tarkib bilan taqqoslamoqchisiz? Nomini yozing. "
+            "Men faqat mavjud va tasdiqlangan ma'lumotlarni solishtiraman.",
+            reply_markup=main_keyboard(),
+        )
+        return
+    if text == "Ovozli yordam":
+        await message.reply_text("Savolingizni Telegram ovozli xabar sifatida yuboring.", reply_markup=main_keyboard())
+        return
+    if text == "Yo'riqnoma":
+        await message.reply_text(
+            "Taqdimotdagi yo'riqnoma: 16 yoshdan boshlab kattalar ovqatdan keyin kuniga 1–2 tabletka. "
+            "Shaxsiy sog'liq holati, homiladorlik, emizish yoki dori qabul qilishda shifokor/farmatsevt bilan maslahatlashing.",
+            reply_markup=main_keyboard(),
+        )
+        return
+    if text == "Operator":
+        await message.reply_text(f"Operator bilan bog'lanish: {OPERATOR_PHONE}", reply_markup=main_keyboard())
+        return
+    if text == "Kabinet":
+        enabled = "yoqilgan" if user.id in memory_enabled else "o'chirilgan"
+        await message.reply_text(
+            f"Kabinet\nSuhbat xotirasi: {enabled}\n"
+            "Xotirani yoqish: /memory_on\nO'chirish: /memory_off\nKontekstni tozalash: /forget",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    await message.chat.send_action(ChatAction.TYPING)
+    history = chat_history.get(user.id, []) if user.id in memory_enabled else []
+    try:
+        answer = await gemini_text(text, history)
+        if user.id in memory_enabled:
+            history.extend([
+                {"role": "user", "text": text},
+                {"role": "model", "text": answer},
+            ])
+            chat_history[user.id] = history[-MAX_HISTORY:]
+        await message.reply_text(answer, reply_markup=main_keyboard())
+    except Exception as exc:
+        log.exception("Text handler Gemini error: %s", exc)
+        await message.reply_text(
+            "Hozir AI xizmatiga ulanishda muammo yuz berdi. Birozdan keyin qayta urinib ko'ring.\n"
+            f"Texnik ma'lumot: {str(exc)[:700]}",
+            reply_markup=main_keyboard(),
+        )
+
+
+async def addstock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global USER_STOCK
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    if not ADMIN_ID or user.id != ADMIN_ID:
+        await message.reply_text("Bu buyruq faqat admin uchun.")
+        return
+    if not context.args:
+        await message.reply_text("Foydalanish: /addstock soni\nMasalan: /addstock 20")
+        return
+    try:
+        quantity = int(context.args[0])
+        if quantity < 0:
+            raise ValueError
+    except ValueError:
+        await message.reply_text("Miqdor 0 yoki undan katta butun son bo'lishi kerak.")
+        return
+    USER_STOCK = quantity
+    await message.reply_text(f"Admin qaydi qabul qilindi: {quantity} dona. Bu faqat bot ichidagi vaqtinchalik qayd.")
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.exception("Unhandled Telegram application error", exc_info=context.error)
+
+
+async def post_init(application: Application) -> None:
+    try:
+        bot_info = await application.bot.get_me()
+        log.info("Bot started: @%s", bot_info.username)
+        # A quick lightweight API check at startup catches invalid keys early.
+        await gemini_client.aio.models.generate_content(
+            model=GEMINI_MODEL,
+            contents="Javob: OK",
+            config=types.GenerateContentConfig(max_output_tokens=10, temperature=0),
+        )
+        log.info("Gemini startup check succeeded with model %s", GEMINI_MODEL)
+    except Exception as exc:
+        log.exception("Startup service check failed: %s", exc)
+
+
+async def post_shutdown(application: Application) -> None:
+    try:
+        await gemini_client.aio.aclose()
+    except Exception:
+        log.exception("Gemini client close failed")
+
+
+def build_application() -> Application:
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("memory_on", memory_on))
+    application.add_handler(CommandHandler("memory_off", memory_off))
+    application.add_handler(CommandHandler("forget", forget))
+    application.add_handler(CommandHandler("gemini_test", gemini_test))
+    application.add_handler(CommandHandler("addstock", addstock))
+    application.add_handler(MessageHandler(filters.LOCATION, location_handler))
+    application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    application.add_error_handler(error_handler)
+    return application
+
+
+def main() -> None:
+    log.info("Starting Ostoewell AI bot...")
+    application = build_application()
+    application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
