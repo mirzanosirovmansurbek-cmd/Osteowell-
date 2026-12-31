@@ -1,558 +1,310 @@
+"""Ostoewell AI Telegram bot. Separate from the existing Ostoewell Savdo bot."""
+from __future__ import annotations
 
+import asyncio
+import csv
+import html
+import json
+import logging
+import math
 import os
 import re
-import csv
-import math
-import logging
-import asyncio
-import unicodedata
 import sqlite3
-from datetime import datetime, timezone, timedelta
-from difflib import SequenceMatcher
+import time
+from pathlib import Path
+from typing import Any
 
-import aiohttp
+import httpx
 from dotenv import load_dotenv
 from google import genai
-
-from telegram import (
-    Update,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from google.genai import types
+from telegram import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
     CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
 
-# ============================================================
-# 1. SOZLAMALAR
-# ============================================================
-
 load_dotenv()
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("ostoewell_ai")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-DB_PATH = os.getenv("DB_PATH", "ostoewell.db")
-STOCK_CSV = os.getenv("STOCK_CSV", "inventory.csv")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+OPERATOR_PHONE = os.getenv("OPERATOR_PHONE", "+998 93 471 57 57")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+UZMAPS_API_KEY = os.getenv("UZMAPS_API_KEY", "").strip()
+DATABASE_PATH = os.getenv("DATABASE_PATH", "ostoewell_ai.sqlite3")
+PHARMACY_CSV = os.getenv("PHARMACY_CSV", "pharmacies.csv")
 
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN kiritilmagan.")
+OVERPASS_URLS = [
+    x.strip()
+    for x in os.getenv(
+        "OVERPASS_URLS",
+        "https://overpass-api.de/api/interpreter,"
+        "https://overpass.kumi.systems/api/interpreter",
+    ).split(",")
+    if x.strip()
+]
 
-if not GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY kiritilmagan.")
+NOMINATIM_URL = "https://nominatim.openstreetmap.org"
+UZMAPS_URL = "https://uzmaps.uz"
+HTTP_TIMEOUT = 18.0
+MAX_HISTORY = 12
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+MENU = ReplyKeyboardMarkup(
+    [
+        ["💊 Mahsulot", "🔎 Dorixona"],
+        ["🤖 Maslahat", "⚖️ Taqqoslash"],
+        ["🎙 Ovozli yordam", "📘 Yo‘riqnoma"],
+        ["👤 Kabinet", "☎️ Operator"],
+    ],
+    resize_keyboard=True,
 )
 
-log = logging.getLogger("osteowell_bot")
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+PRODUCT_FACTS = """
+Mahsulot: WellNor Premium Quality Bone & Joint Support Formula
+(Ostoewell taqdimotida shunday nomlangan).
 
-OVERPASS_ENDPOINTS = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-]
+Qadoq: 60 tabletka.
+Mahsulot shisha idishda; qopqoq ostida plomba mavjud.
 
-NOMINATIM_SEARCH = "https://nominatim.openstreetmap.org/search"
-NOMINATIM_REVERSE = "https://nominatim.openstreetmap.org/reverse"
+Bir tabletkadagi tarkib:
+- Calcium citrate 500 mg
+- Zinc citrate 15 mg
+- Vitamin D3 600 IU (15 mcg)
+- Vitamin K2 MK-7 45 mcg
 
-USER_AGENT = "OsteowellAI-TelegramBot/1.0"
-STOCK_MAX_AGE_HOURS = 12
-MAX_RESULTS = 50
+Taqdimotdan tiklangan qo‘llash ko‘rsatmasi:
+16 yoshdan boshlab kattalar ovqatdan keyin kuniga 1–2 tabletka.
 
+Taqdimotda qayd etilgan ehtiyot choralari:
+tarkibiy qismlarga allergiya, giperkalsemiya, buyrak yetishmovchiligi
+va D vitaminini ortiqcha qabul qilish holatlarida ehtiyot bo‘lish/qo‘llamaslik.
+Vitamin K2 warfarin bilan o‘zaro ta’sirlashishi mumkin.
 
-# ============================================================
-# 2. MAHSULOT NOMLARINI ANIQLASH
-# ============================================================
+Nojo‘ya ta’sirlarning to‘liq ro‘yxati hozirgi ma’lumotlarda mavjud emas.
+Uni taxmin qilib yozma.
 
-PRODUCT_ALIASES = [
-    "osteowell",
-    "ostoewell",
-    "osteo well",
-    "osteo-well",
-    "osteowel",
-    "osteowelll",
-    "osteowil",
-    "osteowall",
-    "osteovel",
-    "остеовел",
-    "остеовелл",
-    "остеовэл",
-    "остеовэлл",
-    "остео вел",
-    "остео велл",
-    "остевел",
-    "остевелл",
-]
+Mahsulotni dori sifatida tashxis yoki davolash kafolati bilan taqdim etma.
+Tibbiy holat, homiladorlik/emizish, surunkali kasallik yoki dori qabul
+qilish bo‘lsa shifokor/farmatsevt bilan maslahatni tavsiya qil.
 
-BRAND_ALIASES = [
-    "wellnor",
-    "well nor",
-    "велнор",
-    "вел нор",
-]
-
-CYRILLIC_TO_LATIN = str.maketrans({
-    "а": "a", "б": "b", "в": "v", "г": "g",
-    "д": "d", "е": "e", "ё": "yo", "ж": "zh",
-    "з": "z", "и": "i", "й": "y", "к": "k",
-    "л": "l", "м": "m", "н": "n", "о": "o",
-    "п": "p", "р": "r", "с": "s", "т": "t",
-    "у": "u", "ф": "f", "х": "x", "ц": "ts",
-    "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "",
-    "ь": "", "ы": "y", "э": "e", "ю": "yu",
-    "я": "ya",
-})
-
-
-def normalize(value):
-    value = unicodedata.normalize(
-        "NFKC",
-        str(value or "")
-    ).lower()
-
-    value = value.translate(CYRILLIC_TO_LATIN)
-
-    return re.sub(r"[^a-z0-9]", "", value)
-
-
-NORMALIZED_ALIASES = [
-    normalize(x) for x in PRODUCT_ALIASES
-]
-
-
-def is_product_mentioned(text):
-    raw = str(text or "").lower()
-    norm = normalize(raw)
-
-    if any(
-        alias and alias in norm
-        for alias in NORMALIZED_ALIASES
-    ):
-        return True
-
-    words = re.findall(
-        r"[a-zA-Zа-яА-ЯёЁ]+",
-        raw
-    )
-
-    for size in (1, 2, 3):
-        for start in range(
-            max(0, len(words) - size + 1)
-        ):
-            candidate = normalize(
-                "".join(words[start:start + size])
-            )
-
-            if len(candidate) < 6:
-                continue
-
-            for known in NORMALIZED_ALIASES:
-                if SequenceMatcher(
-                    None,
-                    candidate,
-                    known
-                ).ratio() >= 0.84:
-                    return True
-
-    return False
-
-
-def is_brand_mentioned(text):
-    norm = normalize(text)
-
-    return any(
-        normalize(x) in norm
-        for x in BRAND_ALIASES
-    )
-
-
-# ============================================================
-# 3. MAHSULOT MA'LUMOTLARI
-# ============================================================
-
-PRODUCT_INFO = """
-Mahsulot nomi: WellNor Osteowell.
-
-Osteowell, Ostoewell va Остеовел/Остеовелл
-mahsulot nomining turli yozilishlari.
-
-WellNor — brend nomi.
-
-Qadoq: shisha idish.
-Qopqoq ostida himoya plombasi mavjud.
-
-Mahsulot tarkibi, dozasi, klinik samarasi,
-qarshi ko'rsatmalari, narxi yoki ro'yxatdan
-o'tkazilishi haqida hujjatda tekshirilmagan
-ma'lumotni o'ylab topmang.
-
-Zarur bo'lsa, rasmiy yo'riqnoma yoki shifokor
-bilan tekshirishni tavsiya qiling.
-"""
+Hech qachon “7 ta himoya plombasi” demagin.
+To‘g‘ri ifoda: “qopqoq ostida plomba mavjud”.
+Plastik idish bilan taqqoslab, asossiz sifat da’vosi qilma.
+""".strip()
 
 SYSTEM_PROMPT = f"""
-Siz WellNor Osteowell AI yordamchisiz.
+Sen Ostoewell mahsuloti bo‘yicha o‘zbek tilida yordam beruvchi
+axborot botisan.
 
-{PRODUCT_INFO}
+Faqat quyidagi tasdiqlangan mahsulot faktlariga tayan:
+{PRODUCT_FACTS}
 
-QOIDALAR:
+Tibbiy tashxis qo‘yma, kasallikni davolaydi deb va’da berma,
+doza yoki tarkibni o‘zgartirma.
 
-- Foydalanuvchi qaysi tilda yozsa, shu tilda javob bering.
-- Osteowell nomining lotin va kirill yozilishlarini tushuning.
-- Tashxis qo'ymang.
-- Davolashni mustaqil belgilamang.
-- Tasdiqlanmagan tarkib va dozani aytmang.
-- Narxni taxmin qilmang.
-- Dorixona mavjudligini taxmin qilmang.
-- Foydalanuvchiga tushunarli va aniq javob bering.
+Savol faktlardan tashqarida bo‘lsa, ma’lumot yetarli emasligini ayt.
+Shoshilinch alomatlarda tez yordam/shifokorga murojaat qilishni ayt.
+
+Javoblar sodda, aniq va ixcham bo‘lsin.
+Mahsulot borligini dorixona qidiruvi tasdiqlamaguncha va’da qilma.
 """
 
 
 # ============================================================
-# 4. TILLAR
+# MA'LUMOTLAR BAZASI
 # ============================================================
 
-TEXT = {
-    "uz": {
-        "welcome": (
-            "Assalomu alaykum!\n\n"
-            "Men WellNor Osteowell AI yordamchisiman.\n"
-            "Mahsulot haqida savol bering yoki GPS orqali "
-            "dorixona qidiring."
-        ),
-        "location": (
-            "Dorixonalarni qidirish uchun GPS "
-            "joylashuvingizni yuboring."
-        ),
-        "searching": (
-            "Dorixonalar qidirilmoqda. "
-            "Bu biroz vaqt olishi mumkin."
-        ),
-        "consent": (
-            "Suhbat tarixini keyingi suhbatlarda "
-            "ishlatish uchun saqlashga rozimisiz?"
-        ),
-        "yes": "Roziligingiz qabul qilindi.",
-        "no": "Suhbat tarixi saqlanmaydi.",
-        "deleted": "Suhbat xotirasi o'chirildi.",
-        "error": "Xatolik yuz berdi. Keyinroq urinib ko'ring.",
-    },
-    "ru": {
-        "welcome": (
-            "Здравствуйте! Я AI-помощник WellNor Osteowell."
-        ),
-        "location": "Отправьте GPS-геолокацию для поиска аптек.",
-        "searching": "Ищу аптеки. Это может занять некоторое время.",
-        "consent": "Разрешаете сохранять историю бесед?",
-        "yes": "Согласие принято.",
-        "no": "История бесед не сохраняется.",
-        "deleted": "История бесед удалена.",
-        "error": "Произошла ошибка. Попробуйте позже.",
-    },
-    "en": {
-        "welcome": "Hello! I am the WellNor Osteowell AI assistant.",
-        "location": "Share your GPS location to search for pharmacies.",
-        "searching": "Searching pharmacies. This may take a moment.",
-        "consent": "Do you consent to saving conversation history?",
-        "yes": "Consent accepted.",
-        "no": "Conversation history will not be saved.",
-        "deleted": "Conversation memory deleted.",
-        "error": "An error occurred. Please try again later.",
-    },
-}
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DATABASE_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-def language_of(user):
-    code = (
-        getattr(user, "language_code", None) or "uz"
-    ).lower()
-
-    if code.startswith("ru"):
-        return "ru"
-
-    if code.startswith("en"):
-        return "en"
-
-    return "uz"
-
-
-# ============================================================
-# 5. MA'LUMOTLAR BAZASI
-# ============================================================
-
-def db_connect():
-    con = sqlite3.connect(
-        DB_PATH,
-        timeout=30
-    )
-
-    con.row_factory = sqlite3.Row
-
-    return con
-
-
-def init_db():
-
-    with db_connect() as con:
-
-        con.execute("""
+def init_db() -> None:
+    with db() as c:
+        c.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
-                language TEXT NOT NULL DEFAULT 'uz',
-                consent INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                consent INTEGER DEFAULT 0,
+                created REAL,
+                province TEXT DEFAULT ''
             )
         """)
 
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                user_id INTEGER,
+                role TEXT,
+                content TEXT,
+                created REAL
             )
         """)
 
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS pharmacies (
-                osm_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                address TEXT NOT NULL DEFAULT '',
-                lat REAL NOT NULL,
-                lon REAL NOT NULL,
-                phone TEXT NOT NULL DEFAULT '',
-                region TEXT NOT NULL DEFAULT '',
-                district TEXT NOT NULL DEFAULT '',
-                stock_status TEXT NOT NULL DEFAULT 'unknown',
-                verified_at TEXT NOT NULL DEFAULT '',
-                stock_source TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS confirmed_stock (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pharmacy_name TEXT,
+                address TEXT,
+                phone TEXT,
+                lat REAL,
+                lon REAL,
+                product TEXT DEFAULT 'Ostoewell',
+                status TEXT DEFAULT 'confirmed',
+                checked_at TEXT,
+                source TEXT
             )
         """)
 
-        con.execute("""
-            CREATE INDEX IF NOT EXISTS idx_pharmacy_region
-            ON pharmacies(region)
+        c.execute("""
+            CREATE INDEX IF NOT EXISTS idx_history_user
+            ON history(user_id, id)
         """)
 
-
-def register_user(user_id, lang):
-
-    with db_connect() as con:
-
-        con.execute("""
-            INSERT OR IGNORE INTO users(
-                user_id, language, created_at
-            )
-            VALUES (?, ?, ?)
-        """, (
-            user_id,
-            lang,
-            datetime.now(timezone.utc).isoformat()
-        ))
+    load_confirmed_csv()
 
 
-def consent_enabled(user_id):
+def load_confirmed_csv() -> None:
+    path = Path(PHARMACY_CSV)
 
-    with db_connect() as con:
-
-        row = con.execute(
-            "SELECT consent FROM users WHERE user_id=?",
-            (user_id,)
-        ).fetchone()
-
-    return bool(row and row["consent"])
-
-
-def set_consent(user_id, enabled):
-
-    with db_connect() as con:
-
-        con.execute(
-            "UPDATE users SET consent=? WHERE user_id=?",
-            (1 if enabled else 0, user_id)
-        )
-
-        if not enabled:
-            con.execute(
-                "DELETE FROM messages WHERE user_id=?",
-                (user_id,)
-            )
-
-
-def save_message(user_id, role, content):
-
-    if not consent_enabled(user_id):
+    if not path.exists():
         return
 
-    with db_connect() as con:
+    try:
+        with db() as c, path.open(
+            "r", encoding="utf-8-sig", newline=""
+        ) as f:
+            reader = csv.DictReader(f)
 
-        con.execute("""
-            INSERT INTO messages(
-                user_id, role, content, created_at
-            )
-            VALUES (?, ?, ?, ?)
-        """, (
-            user_id,
-            role,
-            str(content)[:5000],
-            datetime.now(timezone.utc).isoformat()
-        ))
-
-        con.execute("""
-            DELETE FROM messages
-            WHERE user_id=?
-            AND id NOT IN (
-                SELECT id FROM messages
-                WHERE user_id=?
-                ORDER BY id DESC
-                LIMIT 20
-            )
-        """, (
-            user_id,
-            user_id
-        ))
-
-
-def get_history(user_id):
-
-    if not consent_enabled(user_id):
-        return []
-
-    with db_connect() as con:
-
-        rows = con.execute("""
-            SELECT role, content
-            FROM messages
-            WHERE user_id=?
-            ORDER BY id DESC
-            LIMIT 12
-        """, (user_id,)).fetchall()
-
-    return list(reversed([
-        dict(row) for row in rows
-    ]))
-
-
-# ============================================================
-# 6. DORIXONA ZAXIRASI CSV
-# ============================================================
-
-def import_stock_csv():
-
-    if not os.path.isfile(STOCK_CSV):
-        log.info(
-            "%s topilmadi. Zaxira aniqlanmagan bo'lib qoladi.",
-            STOCK_CSV
-        )
-        return
-
-    with open(
-        STOCK_CSV,
-        "r",
-        encoding="utf-8-sig",
-        newline=""
-    ) as file:
-
-        reader = csv.DictReader(file)
-
-        required = {
-            "osm_id",
-            "stock_status",
-            "verified_at"
-        }
-
-        if (
-            not reader.fieldnames
-            or not required.issubset(set(reader.fieldnames))
-        ):
-            log.error(
-                "inventory.csv ustunlari noto'g'ri. "
-                "Kerakli ustunlar: %s",
-                required
-            )
-            return
-
-        with db_connect() as con:
-
-            for row in reader:
-
-                osm_key = (
-                    row.get("osm_id") or ""
-                ).strip()
-
-                status = (
-                    row.get("stock_status") or ""
-                ).strip().lower()
-
-                verified_at = (
-                    row.get("verified_at") or ""
-                ).strip()
-
-                source = (
-                    row.get("source")
-                    or "inventory.csv"
-                ).strip()
-
+            for r in reader:
                 if (
-                    not osm_key
-                    or status not in {"yes", "no"}
-                    or not verified_at
+                    not r.get("pharmacy_name")
+                    or not r.get("lat")
+                    or not r.get("lon")
                 ):
                     continue
 
-                try:
-                    stamp = datetime.fromisoformat(
-                        verified_at.replace("Z", "+00:00")
+                c.execute(
+                    """
+                    INSERT INTO confirmed_stock(
+                        pharmacy_name, address, phone, lat, lon,
+                        product, status, checked_at, source
                     )
-
-                    if stamp.tzinfo is None:
-                        stamp = stamp.replace(
-                            tzinfo=timezone.utc
-                        )
-
-                except ValueError:
-                    log.warning(
-                        "Noto'g'ri sana: %s",
-                        verified_at
+                    SELECT ?,?,?,?,?,?,?,?,?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM confirmed_stock
+                        WHERE pharmacy_name=? AND address=?
                     )
-                    continue
+                    """,
+                    (
+                        r.get("pharmacy_name"),
+                        r.get("address", ""),
+                        r.get("phone", ""),
+                        float(r["lat"]),
+                        float(r["lon"]),
+                        r.get("product", "Ostoewell"),
+                        r.get("status", "confirmed"),
+                        r.get("checked_at", ""),
+                        r.get("source", "CSV"),
+                        r.get("pharmacy_name"),
+                        r.get("address", ""),
+                    ),
+                )
 
-                con.execute("""
-                    UPDATE pharmacies
-                    SET stock_status=?,
-                        verified_at=?,
-                        stock_source=?
-                    WHERE osm_id=?
-                """, (
-                    status,
-                    stamp.isoformat(),
-                    source,
-                    osm_key
-                ))
+    except Exception:
+        log.exception("pharmacies.csv faylini o‘qishda xato")
+
+
+def user_consent(user_id: int) -> bool:
+    with db() as c:
+        row = c.execute(
+            "SELECT consent FROM users WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+
+        return bool(row and row["consent"])
+
+
+def set_consent(user_id: int, value: bool) -> None:
+    with db() as c:
+        c.execute(
+            """
+            INSERT INTO users(user_id, consent, created)
+            VALUES(?,?,?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET consent=excluded.consent
+            """,
+            (user_id, int(value), time.time()),
+        )
+
+        if not value:
+            c.execute(
+                "DELETE FROM history WHERE user_id=?",
+                (user_id,),
+            )
+
+
+def history_get(user_id: int) -> list[dict[str, str]]:
+    if not user_consent(user_id):
+        return []
+
+    with db() as c:
+        rows = c.execute(
+            """
+            SELECT role, content
+            FROM history
+            WHERE user_id=?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (user_id, MAX_HISTORY),
+        ).fetchall()
+
+    return [
+        {"role": r["role"], "content": r["content"]}
+        for r in reversed(rows)
+    ]
+
+
+def history_add(user_id: int, role: str, content: str) -> None:
+    if not user_consent(user_id):
+        return
+
+    with db() as c:
+        c.execute(
+            """
+            INSERT INTO history(user_id, role, content, created)
+            VALUES(?,?,?,?)
+            """,
+            (user_id, role, content[:6000], time.time()),
+        )
 
 
 # ============================================================
-# 7. MASOFA HISOBLASH
+# DORIXONA QIDIRUV MODULI
 # ============================================================
 
-def haversine_km(lat1, lon1, lat2, lon2):
-
-    earth_radius = 6371.0088
+def haversine_km(
+    lat1: float,
+    lon1: float,
+    lat2: float,
+    lon2: float,
+) -> float:
+    r = 6371.0088
 
     p1 = math.radians(lat1)
     p2 = math.radians(lat2)
-
     dp = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
 
@@ -563,308 +315,433 @@ def haversine_km(lat1, lon1, lat2, lon2):
         * math.sin(dl / 2) ** 2
     )
 
-    return (
-        2
-        * earth_radius
-        * math.asin(math.sqrt(a))
-    )
+    return 2 * r * math.asin(math.sqrt(a))
 
 
-# ============================================================
-# 8. OPENSTREETMAP YORDAMIDA DORIXONA QIDIRISH
-# ============================================================
-
-def osm_id(element):
-
-    return (
-        str(element.get("type"))
-        + "-"
-        + str(element.get("id"))
-    )
-
-
-def element_point(element):
-
-    if element.get("type") == "node":
-
-        return (
-            element.get("lat"),
-            element.get("lon")
+async def http_get_json(
+    url: str,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = HTTP_TIMEOUT,
+) -> dict:
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=True,
+    ) as client:
+        response = await client.get(
+            url,
+            params=params,
+            headers=headers,
         )
+        response.raise_for_status()
+        return response.json()
 
-    center = element.get("center") or {}
 
-    return (
-        center.get("lat"),
-        center.get("lon")
+def looks_like_pharmacy(item: dict) -> bool:
+    categories = item.get("categories", []) or []
+
+    if isinstance(categories, list):
+        category_text = " ".join(map(str, categories))
+    else:
+        category_text = str(categories)
+
+    fields = [
+        item.get("name", ""),
+        item.get("name_alt", ""),
+        category_text,
+        item.get("map_category", ""),
+    ]
+
+    s = " ".join(map(str, fields)).lower()
+
+    keys = (
+        "pharmacy",
+        "apteka",
+        "аптек",
+        "dorix",
+        "dorih",
+        "drugstore",
     )
 
-
-def element_tags(element):
-
-    return element.get("tags") or {}
+    return any(k in s for k in keys)
 
 
-def first_tag(tags, keys):
+def normalize_pharmacy(
+    item: dict,
+    distance: float,
+    source: str,
+) -> dict:
+    phones = item.get("phones") or []
 
-    for key in keys:
-
-        value = tags.get(key)
-
-        if value:
-            return str(value).strip()
-
-    return ""
-
-
-def element_address(tags):
-
-    parts = []
-
-    street = first_tag(
-        tags,
-        ["addr:street", "addr:place"]
-    )
-
-    number = first_tag(
-        tags,
-        ["addr:housenumber"]
-    )
-
-    locality = first_tag(
-        tags,
-        [
-            "addr:suburb",
-            "addr:quarter",
-            "addr:city",
-            "addr:town",
-            "addr:village"
-        ]
-    )
-
-    if street:
-
-        parts.append(
-            street + (
-                f", {number}" if number else ""
-            )
-        )
-
-    elif number:
-        parts.append(number)
-
-    if locality and locality not in parts:
-        parts.append(locality)
-
-    return ", ".join(parts)
-
-
-def save_pharmacy(element, region="", district=""):
-
-    tags = element_tags(element)
-
-    lat, lon = element_point(element)
-
-    if lat is None or lon is None:
-        return None
-
-    name = first_tag(
-        tags,
-        ["name", "name:uz", "name:ru", "brand", "operator"]
-    ) or "Dorixona"
-
-    address = element_address(tags)
-
-    phone = first_tag(
-        tags,
-        ["phone", "contact:phone", "mobile"]
-    )
-
-    key = osm_id(element)
-
-    with db_connect() as con:
-
-        con.execute("""
-            INSERT INTO pharmacies(
-                osm_id, name, address, lat, lon,
-                phone, region, district, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-
-            ON CONFLICT(osm_id) DO UPDATE SET
-                name=excluded.name,
-
-                address=CASE
-                    WHEN excluded.address<>''
-                    THEN excluded.address
-                    ELSE pharmacies.address
-                END,
-
-                lat=excluded.lat,
-                lon=excluded.lon,
-
-                phone=CASE
-                    WHEN excluded.phone<>''
-                    THEN excluded.phone
-                    ELSE pharmacies.phone
-                END,
-
-                region=CASE
-                    WHEN excluded.region<>''
-                    THEN excluded.region
-                    ELSE pharmacies.region
-                END,
-
-                district=CASE
-                    WHEN excluded.district<>''
-                    THEN excluded.district
-                    ELSE pharmacies.district
-                END,
-
-                updated_at=excluded.updated_at
-        """, (
-            key,
-            name,
-            address,
-            float(lat),
-            float(lon),
-            phone,
-            region,
-            district,
-            datetime.now(timezone.utc).isoformat()
-        ))
+    if isinstance(phones, str):
+        phone = phones
+    elif phones:
+        phone = str(phones[0])
+    else:
+        phone = ""
 
     return {
-        "osm_id": key,
-        "name": name,
-        "address": (
-            address
-            or "Xaritada to'liq manzil ko'rsatilmagan"
+        "name": (
+            item.get("name")
+            or item.get("name_alt")
+            or "Dorixona"
         ),
-        "lat": float(lat),
-        "lon": float(lon),
+        "address": (
+            item.get("address")
+            or item.get("label")
+            or "Manzil xaritada ko‘rsatilgan"
+        ),
         "phone": phone,
+        "lat": float(item["lat"]),
+        "lon": float(item["lon"]),
+        "distance": distance,
+        "source": source,
     }
 
 
-async def overpass_query(query):
+def dedupe(items: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
 
-    timeout = aiohttp.ClientTimeout(total=180)
+    for x in sorted(
+        items,
+        key=lambda z: z.get("distance", 99999),
+    ):
+        key = (
+            re.sub(
+                r"[^a-zа-я0-9]",
+                "",
+                x["name"].lower(),
+            )
+            + f"_{round(x['lat'], 3)}_{round(x['lon'], 3)}"
+        )
+
+        if key not in seen:
+            seen.add(key)
+            out.append(x)
+
+    return out
+
+
+async def uzmaps_pharmacies(
+    lat: float,
+    lon: float,
+    radius_km: float,
+) -> list[dict]:
+    """UzMaps v2 qidiruvi; natijalar radius bo‘yicha qayta tekshiriladi."""
+
+    if not UZMAPS_API_KEY:
+        return []
 
     headers = {
-        "User-Agent": USER_AGENT
+        "X-API-Key": UZMAPS_API_KEY,
     }
 
-    async with aiohttp.ClientSession(
-        timeout=timeout,
-        headers=headers
-    ) as session:
+    queries = [
+        "dorixona",
+        "аптека",
+        "pharmacy",
+        "dorihona",
+        "fgntrf",
+    ]
 
-        for endpoint in OVERPASS_ENDPOINTS:
+    found: list[dict] = []
 
-            try:
+    for q in queries:
+        try:
+            data = await http_get_json(
+                f"{UZMAPS_URL}/api/v2/search/businesses",
+                {
+                    "q": q,
+                    "lat": lat,
+                    "lon": lon,
+                    "lang": "uz",
+                    "limit": 50,
+                },
+                headers,
+            )
 
-                async with session.post(
-                    endpoint,
-                    data={"data": query}
-                ) as response:
+            for item in data.get("results", []):
+                ilat = item.get("lat")
+                ilon = item.get("lon")
 
-                    if response.status == 200:
-                        return await response.json()
+                if ilat is None or ilon is None:
+                    continue
 
-                    log.warning(
-                        "Overpass status: %s",
-                        response.status
-                    )
-
-            except (
-                aiohttp.ClientError,
-                asyncio.TimeoutError
-            ) as error:
-
-                log.warning(
-                    "Overpass xatosi: %s",
-                    error
+                dist = haversine_km(
+                    lat,
+                    lon,
+                    float(ilat),
+                    float(ilon),
                 )
 
-    return {"elements": []}
+                if (
+                    dist <= radius_km
+                    and looks_like_pharmacy(item)
+                ):
+                    found.append(
+                        normalize_pharmacy(
+                            item,
+                            dist,
+                            "UzMaps",
+                        )
+                    )
+
+        except Exception as e:
+            log.warning("UzMaps q=%s: %s", q, e)
+
+    return dedupe(found)
 
 
-def deduplicate(pharmacies):
-
-    unique = {}
-
-    for item in pharmacies:
-        unique[item["osm_id"]] = item
-
-    return list(unique.values())
-
-
-async def search_nearby_osm(lat, lon, radius):
+async def overpass_pharmacies(
+    lat: float,
+    lon: float,
+    radius_km: float,
+) -> list[dict]:
+    radius_m = int(radius_km * 1000)
 
     query = f"""
-    [out:json][timeout:150];
-
+    [out:json][timeout:25];
     (
-      nwr["amenity"="pharmacy"]
-      (around:{int(radius)},{lat},{lon});
-
-      nwr["shop"="chemist"]
-      (around:{int(radius)},{lat},{lon});
+      node(around:{radius_m},{lat},{lon})[amenity=pharmacy];
+      way(around:{radius_m},{lat},{lon})[amenity=pharmacy];
+      relation(around:{radius_m},{lat},{lon})[amenity=pharmacy];
+      node(around:{radius_m},{lat},{lon})[healthcare=pharmacy];
+      way(around:{radius_m},{lat},{lon})[healthcare=pharmacy];
     );
-
     out center tags;
     """
 
-    data = await overpass_query(query)
+    for endpoint in OVERPASS_URLS:
+        try:
+            async with httpx.AsyncClient(timeout=35) as client:
+                resp = await client.post(
+                    endpoint,
+                    data={"data": query},
+                    headers={
+                        "User-Agent": "OstoewellAI/1.0",
+                    },
+                )
 
-    found = []
+                resp.raise_for_status()
+                data = resp.json()
 
-    for element in data.get("elements", []):
+            results = []
 
-        pharmacy = save_pharmacy(element)
+            for el in data.get("elements", []):
+                tags = el.get("tags", {})
+                coords = el.get("center") or el
 
-        if not pharmacy:
-            continue
+                if (
+                    coords.get("lat") is None
+                    or coords.get("lon") is None
+                ):
+                    continue
 
-        pharmacy["distance"] = haversine_km(
-            lat,
-            lon,
-            pharmacy["lat"],
-            pharmacy["lon"]
-        )
+                d = haversine_km(
+                    lat,
+                    lon,
+                    float(coords["lat"]),
+                    float(coords["lon"]),
+                )
 
-        found.append(pharmacy)
+                if d > radius_km:
+                    continue
 
-    return deduplicate(found)
+                results.append(
+                    {
+                        "name": (
+                            tags.get("name")
+                            or tags.get("name:ru")
+                            or "Nomsiz dorixona"
+                        ),
+                        "address": ", ".join(
+                            x
+                            for x in [
+                                tags.get("addr:street"),
+                                tags.get("addr:housenumber"),
+                                tags.get("addr:city"),
+                            ]
+                            if x
+                        ) or "Manzil to‘liq kiritilmagan",
+                        "phone": (
+                            tags.get("phone")
+                            or tags.get("contact:phone")
+                            or ""
+                        ),
+                        "lat": float(coords["lat"]),
+                        "lon": float(coords["lon"]),
+                        "distance": d,
+                        "source": "OpenStreetMap",
+                    }
+                )
+
+            return dedupe(results)
+
+        except Exception as e:
+            log.warning(
+                "Overpass endpoint failed %s: %s",
+                endpoint,
+                e,
+            )
+
+    return []
 
 
-# ============================================================
-# 9. GPS ORQALI VILOYATNI ANIQLASH
-# ============================================================
-
-async def reverse_geography(lat, lon):
-
-    params = {
-        "lat": lat,
-        "lon": lon,
-        "format": "jsonv2",
-        "addressdetails": 1,
-        "accept-language": "en",
-    }
-
-    headers = {
-        "User-Agent": USER_AGENT
-    }
-
-    timeout = aiohttp.ClientTimeout(total=30)
+async def detect_province(
+    lat: float,
+    lon: float,
+) -> tuple[str, str]:
+    """Viloyat nomi va OSM area ID ni aniqlash."""
 
     try:
+        data = await http_get_json(
+            f"{NOMINATIM_URL}/reverse",
+            {
+                "lat": lat,
+                "lon": lon,
+                "format": "jsonv2",
+                "zoom": 5,
+                "addressdetails": 1,
+            },
+            {
+                "User-Agent": "OstoewellAI/1.0 (pharmacy locator)",
+            },
+        )
 
-        async with aiohttp.ClientSession(
-            timeout=timeout,
-            headers=headers
-        ) as session:
+        addr = data.get("address", {})
 
-            async with session.get(
- 
+        province = (
+            addr.get("state")
+            or addr.get("province")
+            or addr.get("region")
+            or ""
+        )
+
+        if province:
+            search = await http_get_json(
+                f"{NOMINATIM_URL}/search",
+                {
+                    "q": f"{province}, Uzbekistan",
+                    "format": "jsonv2",
+                    "limit": 5,
+                    "addressdetails": 1,
+                },
+                {
+                    "User-Agent": "OstoewellAI/1.0 (pharmacy locator)",
+                },
+            )
+
+            for item in search:
+                if (
+                    item.get("osm_type") == "relation"
+                    and item.get("osm_id")
+                ):
+                    area_id = 3600000000 + int(item["osm_id"])
+                    return province, str(area_id)
+
+        return province or "Aniqlanmadi", ""
+
+    except Exception as e:
+        log.warning(
+            "Viloyatni aniqlash xatosi: %s",
+            e,
+        )
+        return "Aniqlanmadi", ""
+
+
+async def overpass_province(
+    lat: float,
+    lon: float,
+) -> tuple[list[dict], str]:
+    province, area_id = await detect_province(lat, lon)
+
+    if not area_id:
+        return [], province
+
+    query = f"""
+    [out:json][timeout:60];
+    area({area_id})->.searchArea;
+    (
+      node(area.searchArea)[amenity=pharmacy];
+      way(area.searchArea)[amenity=pharmacy];
+      relation(area.searchArea)[amenity=pharmacy];
+      node(area.searchArea)[healthcare=pharmacy];
+      way(area.searchArea)[healthcare=pharmacy];
+    );
+    out center tags;
+    """
+
+    for endpoint in OVERPASS_URLS:
+        try:
+            async with httpx.AsyncClient(timeout=70) as client:
+                resp = await client.post(
+                    endpoint,
+                    data={"data": query},
+                    headers={
+                        "User-Agent": "OstoewellAI/1.0",
+                    },
+                )
+
+                resp.raise_for_status()
+                data = resp.json()
+
+            results = []
+
+            for el in data.get("elements", []):
+                tags = el.get("tags", {})
+                p = el.get("center") or el
+
+                if (
+                    p.get("lat") is None
+                    or p.get("lon") is None
+                ):
+                    continue
+
+                d = haversine_km(
+                    lat,
+                    lon,
+                    float(p["lat"]),
+                    float(p["lon"]),
+                )
+
+                results.append(
+                    {
+                        "name": (
+                            tags.get("name")
+                            or tags.get("name:ru")
+                            or "Nomsiz dorixona"
+                        ),
+                        "address": ", ".join(
+                            x
+                            for x in [
+                                tags.get("addr:street"),
+                                tags.get("addr:housenumber"),
+                                tags.get("addr:city"),
+                            ]
+                            if x
+                        ) or province,
+                        "phone": (
+                            tags.get("phone")
+                            or tags.get("contact:phone")
+                            or ""
+                        ),
+                        "lat": float(p["lat"]),
+                        "lon": float(p["lon"]),
+                        "distance": d,
+                        "source": "OpenStreetMap",
+                    }
+                )
+
+            return dedupe(results), province
+
+        except Exception as e:
+            log.warning(
+                "Viloyat Overpass xatosi: %s",
+                e,
+            )
+
+    return [], province
+
+
+async def search_pharmacies(
