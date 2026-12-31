@@ -744,4 +744,472 @@ async def overpass_province(
     return [], province
 
 
-async def search_pharmacies(
+async def search_pharmacies(    lat: float,
+    lon: float,
+) -> tuple[list[dict], str]:
+    """
+    10 km -> 30 km -> viloyat bo‘yicha qidiruv.
+    UzMaps va OpenStreetMap manbalaridan foydalanadi.
+    """
+    for radius in (10, 30):
+        a, b = await asyncio.gather(
+            uzmaps_pharmacies(lat, lon, radius),
+            overpass_pharmacies(lat, lon, radius),
+        )
+
+        combined = dedupe(a + b)
+
+        if combined:
+            return (
+                sorted(combined, key=lambda x: x["distance"]),
+                f"{radius} km radius",
+            )
+
+    local, province = await overpass_province(lat, lon)
+
+    return (
+        sorted(local, key=lambda x: x["distance"]),
+        f"{province} viloyati bo‘yicha" if local else province,
+    )
+
+
+async def send_pharmacy_results(
+    update: Update,
+    lat: float,
+    lon: float,
+) -> None:
+    msg = update.effective_message
+
+    await msg.reply_text(
+        "🔎 Dorixonalarni qidiryapman. Biroz kuting..."
+    )
+
+    places, scope = await search_pharmacies(lat, lon)
+    confirmed = confirmed_stock_near(lat, lon)
+
+    if not places:
+        await msg.reply_text(
+            "Hozircha xarita manbalaridan dorixona topilmadi. "
+            "Keyinroq qayta urinib ko‘ring yoki operatorga murojaat qiling: "
+            + OPERATOR_PHONE
+        )
+        return
+
+    lines = [
+        f"📍 Qidiruv: {scope}",
+        f"Topilgan dorixonalar: {len(places)} ta",
+        "",
+    ]
+
+    for i, p in enumerate(places[:15], 1):
+        lines.append(f"{i}. <b>{html.escape(p['name'])}</b>")
+        lines.append(
+            f"📏 {p['distance']:.1f} km | "
+            f"{html.escape(p['address'])}"
+        )
+
+        if p.get("phone"):
+            lines.append(f"☎️ {html.escape(p['phone'])}")
+
+        lines.append(
+            f"<a href=\"{maps_link(p['lat'], p['lon'])}\">"
+            "Xaritada ochish</a>"
+        )
+        lines.append(
+            f"<i>Manba: {html.escape(p['source'])}. "
+            "Ostoewell mavjudligi tasdiqlanmagan.</i>"
+        )
+        lines.append("")
+
+    confirmed_near = [
+        x for x in confirmed if x["distance"] <= 30
+    ]
+
+    lines.append(
+        "💊 <b>Ostoewell mavjudligi tasdiqlangan dorixonalar:</b>"
+    )
+
+    if confirmed_near:
+        for p in confirmed_near[:10]:
+            lines.append(
+                f"• {html.escape(p['name'])} — "
+                f"{p['distance']:.1f} km"
+            )
+            lines.append(html.escape(p["address"] or ""))
+
+            if p.get("phone"):
+                lines.append(f"☎️ {html.escape(p['phone'])}")
+
+            if p.get("checked_at"):
+                lines.append(
+                    f"Tekshirilgan sana: {html.escape(p['checked_at'])}"
+                )
+    else:
+        lines.append(
+            "Hozircha yaqin atrofda mahsulot borligi tasdiqlangan "
+            "dorixona topilmadi."
+        )
+
+    await msg.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
+# ============================================================
+# GEMINI AI
+# ============================================================
+
+async def gemini_text(user_id: int, prompt: str) -> str:
+    if not GEMINI_API_KEY:
+        return "Gemini API kaliti sozlanmagan."
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    contents = []
+
+    for item in history_get(user_id):
+        contents.append(
+            types.Content(
+                role="user" if item["role"] == "user" else "model",
+                parts=[types.Part.from_text(text=item["content"])],
+            )
+        )
+
+    contents.append(
+        types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=prompt)],
+        )
+    )
+
+    try:
+        response = await asyncio.to_thread(
+            client.models.generate_content,
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.35,
+                max_output_tokens=900,
+            ),
+        )
+
+        answer = (response.text or "Javob tayyorlab bo‘lmadi.").strip()
+
+        history_add(user_id, "user", prompt)
+        history_add(user_id, "model", answer)
+
+        return answer
+
+    except Exception:
+        log.exception("Gemini API xatosi")
+        return "AI xizmatida xatolik yuz berdi. Keyinroq urinib ko‘ring."
+
+
+# ============================================================
+# TELEGRAM BUYRUQLARI
+# ============================================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "Assalomu alaykum! Ostoewell AI yordamchisiga xush kelibsiz.\n\n"
+        "Mahsulot haqida ma’lumot olish, savol berish va "
+        "yaqin dorixonalarni qidirish mumkin.\n"
+        "GPS faqat sizning roziligingiz bilan olinadi.",
+        reply_markup=MENU,
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "Menyudan kerakli bo‘limni tanlang.\n"
+        "/memory_on — suhbat xotirasini yoqish\n"
+        "/memory_off — xotirani o‘chirish\n"
+        "/forget — suhbat tarixini tozalash\n"
+        "/location_help — dorixona qidiruvi\n"
+        f"Operator: {OPERATOR_PHONE}",
+        reply_markup=MENU,
+    )
+
+
+async def memory_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    set_consent(update.effective_user.id, True)
+    await update.effective_message.reply_text(
+        "Suhbat xotirasi yoqildi. /memory_off bilan o‘chirishingiz mumkin."
+    )
+
+
+async def memory_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    set_consent(update.effective_user.id, False)
+    await update.effective_message.reply_text(
+        "Suhbat xotirasi o‘chirildi va saqlangan tarix tozalandi."
+    )
+
+
+async def forget(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    with db() as c:
+        c.execute(
+            "DELETE FROM history WHERE user_id=?",
+            (update.effective_user.id,),
+        )
+    await update.effective_message.reply_text(
+        "Suhbat tarixingiz tozalandi."
+    )
+
+
+async def location_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = ReplyKeyboardMarkup(
+        [
+            [
+                KeyboardButton(
+                    "📍 Joylashuvimni yuborish",
+                    request_location=True,
+                )
+            ],
+            ["Bekor qilish"],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+    await update.effective_message.reply_text(
+        "Dorixona qidirish uchun joylashuvingizni yuboring. "
+        "Bu faqat tugmani bosganingizda amalga oshadi.",
+        reply_markup=keyboard,
+    )
+
+
+async def product_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(PRODUCT_FACTS, reply_markup=MENU)
+
+
+async def operator(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        f"☎️ Operator: {OPERATOR_PHONE}",
+        reply_markup=MENU,
+    )
+
+
+async def cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    enabled = user_consent(update.effective_user.id)
+    status = "yoqilgan" if enabled else "o‘chirilgan"
+
+    await update.effective_message.reply_text(
+        f"👤 Kabinet\nSuhbat xotirasi: {status}\n"
+        "/memory_on yoki /memory_off",
+        reply_markup=MENU,
+    )
+
+
+async def instructions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "📘 Taqdimotdagi ko‘rsatma: 16 yoshdan boshlab "
+        "ovqatdan keyin kuniga 1–2 tabletka. "
+        "Bu shaxsiy tibbiy tavsiya emas. "
+        "Warfarin qabul qilayotganlar K2 sababli shifokor bilan "
+        "maslahatlashishi kerak.",
+        reply_markup=MENU,
+    )
+
+
+# ============================================================
+# XABARLARNI QAYTA ISHLASH
+# ============================================================
+
+async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    loc = update.effective_message.location
+
+    if not loc:
+        return
+
+    await send_pharmacy_results(
+        update,
+        loc.latitude,
+        loc.longitude,
+    )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.effective_message.text or "").strip()
+
+    if text == "Bekor qilish":
+        await update.effective_message.reply_text(
+            "Bekor qilindi.",
+            reply_markup=MENU,
+        )
+    elif text == "🔎 Dorixona":
+        await location_help(update, context)
+    elif text == "💊 Mahsulot":
+        await product_info(update, context)
+    elif text == "☎️ Operator":
+        await operator(update, context)
+    elif text == "👤 Kabinet":
+        await cabinet(update, context)
+    elif text == "📘 Yo‘riqnoma":
+        await instructions(update, context)
+    elif text == "🎙 Ovozli yordam":
+        await update.effective_message.reply_text(
+            "Ovozli xabar yuboring."
+        )
+    elif text in ("🤖 Maslahat", "⚖️ Taqqoslash"):
+        await update.effective_message.reply_text(
+            "Savolingizni yozing."
+        )
+    else:
+        await update.effective_chat.send_action(ChatAction.TYPING)
+        answer = await gemini_text(update.effective_user.id, text)
+        await update.effective_message.reply_text(answer, reply_markup=MENU)
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not GEMINI_API_KEY:
+        await update.effective_message.reply_text(
+            "Ovozli AI xizmati sozlanmagan."
+        )
+        return
+
+    try:
+        voice = update.effective_message.voice
+        tg_file = await context.bot.get_file(voice.file_id)
+        audio = await tg_file.download_as_bytearray()
+
+        client = genai.Client(api_key=GEMINI_API_KEY)
+
+        result = await asyncio.to_thread(
+            client.models.generate_content,
+            model=GEMINI_MODEL,
+            contents=[
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text="Audio xabarni matnga ko‘chir."
+                        ),
+                        types.Part.from_bytes(
+                            data=bytes(audio),
+                            mime_type="audio/ogg",
+                        ),
+                    ],
+                )
+            ],
+        )
+
+        transcript = (result.text or "").strip()
+
+        if not transcript:
+            await update.effective_message.reply_text(
+                "Ovozdan matn ajratilmadi."
+            )
+            return
+
+        await update.effective_message.reply_text(
+            "📝 " + transcript
+        )
+
+        answer = await gemini_text(
+            update.effective_user.id,
+            transcript,
+        )
+
+        await update.effective_message.reply_text(answer)
+
+    except Exception:
+        log.exception("Ovozli xabar xatosi")
+        await update.effective_message.reply_text(
+            "Ovozli xabarni qayta ishlashda xatolik yuz berdi."
+        )
+
+
+# ============================================================
+# ADMIN BUYRUG‘I
+# ============================================================
+
+async def admin_add_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not ADMIN_ID or update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text(
+            "Bu buyruq faqat administrator uchun."
+        )
+        return
+
+    raw = " ".join(context.args)
+    parts = [x.strip() for x in raw.split("|")]
+
+    if len(parts) < 5:
+        await update.effective_message.reply_text(
+            "/addstock nom|manzil|telefon|latitude|longitude|sana|manba"
+        )
+        return
+
+    try:
+        with db() as c:
+            c.execute(
+                """
+                INSERT INTO confirmed_stock(
+                    pharmacy_name, address, phone, lat, lon,
+                    status, checked_at, source
+                )
+                VALUES(?,?,?,?,?,?,?,?)
+                """,
+                (
+                    parts[0],
+                    parts[1],
+                    parts[2],
+                    float(parts[3]),
+                    float(parts[4]),
+                    "confirmed",
+                    parts[5] if len(parts) > 5 else time.strftime("%Y-%m-%d"),
+                    parts[6] if len(parts) > 6 else "Admin tasdig‘i",
+                ),
+            )
+
+        await update.effective_message.reply_text(
+            "Tasdiqlangan dorixona qo‘shildi."
+        )
+
+    except Exception as e:
+        await update.effective_message.reply_text(
+            "Xato: " + str(e)
+        )
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    log.exception("Telegram handler xatosi", exc_info=context.error)
+
+
+# ============================================================
+# ISHGA TUSHIRISH
+# ============================================================
+
+def main():
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN kiritilmagan.")
+
+    init_db()
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("memory_on", memory_on))
+    app.add_handler(CommandHandler("memory_off", memory_off))
+    app.add_handler(CommandHandler("forget", forget))
+    app.add_handler(CommandHandler("location_help", location_help))
+    app.add_handler(CommandHandler("addstock", admin_add_stock))
+
+    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+
+    app.add_error_handler(error_handler)
+
+    log.info("Ostoewell AI bot ishga tushmoqda.")
+
+    app.run_polling(
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES,
+    )
+
+
+if __name__ == "__main__":
+    main()
