@@ -1,512 +1,389 @@
-"""Ostoewell AI Telegram boti uchun to‘liq va uzluksiz main.py kodi."""
-
 import asyncio
+import html
 import logging
 import os
-import sqlite3
-
-from datetime import datetime, timedelta
-from pathlib import Path
+import re
 from typing import Optional
-
-from aiogram import Bot, Dispatcher, F
+import asyncpg
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    KeyboardButton, Message, ReplyKeyboardMarkup,
-)
+from aiogram.filters import CommandStart
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
+from dotenv import load_dotenv
 from google import genai
 
-# =============================================================================
-# 1. ENVIRONMENT & CONFIGURATION
-# =============================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-ADMIN_ID_RAW = os.getenv(
-    "ADMIN_ID", "0"
-).strip()
-OPERATOR_PHONE = os.getenv(
-    "OPERATOR_PHONE", "+998 90 000 00 00"
-).strip()
-DATABASE_PATH = os.getenv(
-    "DATABASE_PATH", "/data/ostoewell_data.sqlite3"
-).strip()
-GEMINI_MODEL = os.getenv(
-    "GEMINI_MODEL", "gemini-2.5-flash-lite"
-).strip()
-PHARMACY_CACHE_TTL_HOURS = int(
-    os.getenv("PHARMACY_CACHE_TTL_HOURS", "12")
-)
-HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "30"))
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
-
-if not BOT_TOKEN:
-    raise RuntimeError(
-        "BOT_TOKEN muhit o'zgaruvchisi topilmadi!"
-    )
-if not GEMINI_API_KEY:
-    raise RuntimeError(
-        "GEMINI_API_KEY muhit o'zgaruvchisi topilmadi!"
-    )
-
-try:
-    ADMIN_ID = (
-        int(ADMIN_ID_RAW) if ADMIN_ID_RAW else 0
-    )  # pylint: disable=invalid-name
-except ValueError:
-    raise RuntimeError("ADMIN_ID butun son bo'lishi kerak!")
+load_dotenv()
 
 logging.basicConfig(
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-log = logging.getLogger("ostoewell")
+logger = logging.getLogger("osteowell_bot")
 
-# Gemini client (created once)
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-PRODUCT_NAME = "WellNor (Osteowell)"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 
-# =============================================================================
-# 2. SQLITE DATABASE INITIALIZATION
-# =============================================================================
+CONTACT_PHONE = "+998 93 471 57 57"
+SEARCH_RADIUS_10KM = 10_000
+SEARCH_RADIUS_30KM = 30_000
+MAX_MESSAGE_LENGTH = 4096
+
+if not BOT_TOKEN:
+    raise ValueError("BOT_TOKEN muhit o'zgaruvchisi topilmadi.")
+if not DATABASE_URL:
+    raise ValueError("DATABASE_URL muhit o'zgaruvchisi topilmadi.")
+
+gemini_client = (
+    genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+)
+db_pool: Optional[asyncpg.Pool] = None
+router = Router()
+
+CYRILLIC_TO_LATIN = {
+    "а": "a",
+    "б": "b",
+    "в": "v",
+    "г": "g",
+    "д": "d",
+    "е": "e",
+    "ё": "yo",
+    "ж": "j",
+    "з": "z",
+    "и": "i",
+    "й": "y",
+    "к": "k",
+    "л": "l",
+    "м": "m",
+    "н": "n",
+    "о": "o",
+    "п": "p",
+    "р": "r",
+    "с": "s",
+    "т": "t",
+    "у": "u",
+    "ф": "f",
+    "х": "x",
+    "ц": "ts",
+    "ч": "ch",
+    "ш": "sh",
+    "щ": "sh",
+    "ъ": "",
+    "ы": "i",
+    "ь": "",
+    "э": "e",
+    "ю": "yu",
+    "я": "ya",
+    "ў": "o",
+    "қ": "q",
+    "ғ": "g",
+    "ҳ": "h",
+}
 
 
-def get_db_connection() -> sqlite3.Connection:
-    db_file = Path(DATABASE_PATH)
-    db_file.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_file))
-    conn.row_factory = sqlite3.Row
-    return conn
+def normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    lowered = text.lower()
+    transliterated = "".join(CYRILLIC_TO_LATIN.get(ch, ch) for ch in lowered)
+    normalized = transliterated.replace("w", "v")
+    normalized = re.sub(r"[^a-z0-9]+", "", normalized)
+    return normalized
 
 
-def init_db() -> None:
-    """SQLite ma'lumotlar bazasi va jadvallarini yaratadi."""
-    with get_db_connection() as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                full_name TEXT,
-                username TEXT,
+async def send_long_message(
+    message: Message, text: str, parse_mode: Optional[str] = None
+):
+    for i in range(0, len(text), MAX_MESSAGE_LENGTH):
+        chunk = text[i : i + MAX_MESSAGE_LENGTH]
+        await message.answer(chunk, parse_mode=parse_mode)
+
+
+def main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(
+                    text="📍 Joylashuvni yuborish", request_location=True
+                )
+            ],
+            [KeyboardButton(text="📞 Aloqa")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+async def init_db() -> asyncpg.Pool:
+    pool = await asyncpg.create_pool(
+        dsn=DATABASE_URL, min_size=1, max_size=10
+    )
+    async with pool.acquire() as conn:
+        await conn.execute("CREATE EXTENSION IF NOT EXISTS postgis;")
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pharmacies (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                normalized_name TEXT NOT NULL,
+                address TEXT,
+                region TEXT,
                 phone TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                last_active TEXT DEFAULT CURRENT_TIMESTAMP
+                location GEOGRAPHY(POINT, 4326) NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW()
             );
-            CREATE TABLE IF NOT EXISTS consultations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                question TEXT NOT NULL,
-                answer TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (user_id) REFERENCES users (user_id)
-            );
-            CREATE TABLE IF NOT EXISTS pharmacy_cache (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                cache_key TEXT UNIQUE NOT NULL,
-                payload TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-        """)
-        conn.commit()
-    log.info("SQLite bazasi muvaffaqiyatli tayyorlandi: %s", DATABASE_PATH)
-
-
-def upsert_user(
-    user_id: int, full_name: Optional[str], username: Optional[str]
-) -> None:
-    now = datetime.utcnow().isoformat()
-    with get_db_connection() as conn:
-        conn.execute(
+            ALTER TABLE pharmacies ADD COLUMN IF NOT EXISTS region TEXT;
+            CREATE INDEX IF NOT EXISTS idx_pharmacies_location ON pharmacies USING GIST (location);
+            CREATE INDEX IF NOT EXISTS idx_pharmacies_normalized_name ON pharmacies (normalized_name);
+            CREATE INDEX IF NOT EXISTS idx_pharmacies_region ON pharmacies (region);
             """
-            INSERT INTO users (user_id, full_name, username, created_at, last_active)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                full_name = excluded.full_name,
-                username = excluded.username,
-                last_active = excluded.last_active
-        """,
-            (user_id, full_name, username, now, now),
         )
-        conn.commit()
+    logger.info("PostGIS ma'lumotlar bazasi tayyorlandi.")
+    return pool
 
 
-def save_consultation(user_id: int, question: str, answer: str) -> None:
-    with get_db_connection() as conn:
-        conn.execute(
-            "INSERT INTO consultations (user_id, question, answer) VALUES (?, ?, ?)",
-            (user_id, question, answer),
-        )
-        conn.commit()
+async def find_nearby_pharmacies(
+    lat: float, lon: float, radius_m: int, limit: int = 10
+):
+    assert db_pool is not None
+    query = """
+        SELECT id, name, address, region, phone,
+               ST_Distance(location, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS distance_m
+        FROM pharmacies
+        WHERE ST_DWithin(location, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
+        ORDER BY location <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography ASC
+        LIMIT $4;
+    """
+    async with db_pool.acquire() as conn:
+        return await conn.fetch(query, lon, lat, radius_m, limit)
 
 
-def get_user_stats(user_id: int) -> dict:  # pylint: disable=too-many-locals
-    with get_db_connection() as conn:
-        user = conn.execute(
-            "SELECT user_id, full_name, username, created_at FROM users WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-        count_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM consultations WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-    return {
-        "full_name": user["full_name"] if user else "Foydalanuvchi",
-        "username": (
-            f"@{user['username']}"
-            if user and user.get("username")
-            else "kiritilmagan"
-        ),
-        "created_at": (
-            user["created_at"][:10]
-            if user and user.get("created_at")
-            else "noma'lum"
-        ),
-        "consultations": count_row["cnt"] if count_row else 0,
-    }
-
-
-def get_cached_pharmacies(cache_key: str) -> Optional[str]:
-    cutoff = datetime.utcnow() - timedelta(hours=PHARMACY_CACHE_TTL_HOURS)
-    with get_db_connection() as conn:
-        row = conn.execute(
-            "SELECT payload, updated_at FROM pharmacy_cache WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-    if not row:
-        return None
-    try:
-        updated_at = datetime.fromisoformat(row["updated_at"])
-    except ValueError:
-        return None
-    if updated_at >= cutoff:
-        return row["payload"]
-    return None
-
-
-def set_cached_pharmacies(cache_key: str, payload: str) -> None:
-    now = datetime.utcnow().isoformat()
-    with get_db_connection() as conn:
-        conn.execute(
+async def find_pharmacies_in_region(lat: float, lon: float, limit: int = 10):
+    assert db_pool is not None
+    async with db_pool.acquire() as conn:
+        nearest = await conn.fetchrow(
             """
-            INSERT INTO pharmacy_cache (cache_key, payload, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                payload = excluded.payload,
-                updated_at = excluded.updated_at
-        """,
-            (cache_key, payload, now),
+            SELECT region FROM pharmacies
+            WHERE region IS NOT NULL AND region <> ''
+            ORDER BY location <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography ASC
+            LIMIT 1;
+            """,
+            lon,
+            lat,
         )
-        conn.commit()
+        if nearest and nearest["region"]:
+            region_name = nearest["region"]
+            rows = await conn.fetch(
+                """
+                SELECT id, name, address, region, phone,
+                       ST_Distance(location, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS distance_m
+                FROM pharmacies
+                WHERE region = $3
+                ORDER BY location <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography ASC
+                LIMIT $4;
+                """,
+                lon,
+                lat,
+                region_name,
+                limit,
+            )
+            return rows, f"Butun viloyat ({region_name})"
 
-
-# =============================================================================
-# 3. GEMINI AI HELPER
-# =============================================================================
-SYSTEM_PROMPT = (
-    f"Siz {PRODUCT_NAME} AI yordamchisisiz. Foydalanuvchilarga o'zbek"
-    " tilida, lo'nda, tushunarli va professional tarzda javob bering. Tibbiy"
-    " tashxis qo'ymang; kerak bo'lsa shifokor bilan maslahatlashishni tavsiya"
-    " eting."
-)
-
-
-async def ask_gemini(prompt: str) -> str:
-    """Gemini API orqali javob oladi."""
-
-    def _call() -> str:
-        response = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=f"{SYSTEM_PROMPT}\n\nSavol: {prompt}",
+        rows = await conn.fetch(
+            """
+            SELECT id, name, address, region, phone,
+                   ST_Distance(location, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS distance_m
+            FROM pharmacies
+            ORDER BY location <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography ASC
+            LIMIT $3;
+            """,
+            lon,
+            lat,
+            limit,
         )
-        return (response.text or "").strip()
+        return rows, "Butun viloyat (hudud ko'rsatilmagan)"
 
+
+async def search_pharmacies_cascade(lat: float, lon: float, limit: int = 10):
+    rows_10km = await find_nearby_pharmacies(
+        lat, lon, SEARCH_RADIUS_10KM, limit
+    )
+    if rows_10km:
+        return rows_10km, "10 km radiusda"
+
+    rows_30km = await find_nearby_pharmacies(
+        lat, lon, SEARCH_RADIUS_30KM, limit
+    )
+    if rows_30km:
+        return rows_30km, "30 km radiusda (10 km ichida topilmadi)"
+
+    rows_region, scope_label = await find_pharmacies_in_region(lat, lon, limit)
+    if rows_region:
+        return rows_region, f"{scope_label} (30 km ichida topilmadi)"
+
+    return [], "topilmadi"
+
+
+async def search_pharmacies_by_name(raw_query: str):
+    assert db_pool is not None
+    norm_q = normalize_text(raw_query)
+    if len(norm_q) < 3:
+        return []
+    query = """
+        SELECT id, name, address, region, phone
+        FROM pharmacies
+        WHERE normalized_name LIKE '%' || $1 || '%'
+        ORDER BY name ASC
+        LIMIT 5;
+    """
+    async with db_pool.acquire() as conn:
+        return await conn.fetch(query, norm_q)
+
+
+async def ask_gemini(user_text: str) -> str:
+    if not gemini_client:
+        return (
+            "Hozircha AI xizmati sozlanmagan. "
+            f"Qo'shimcha ma'lumot uchun qo'ng'iroq qiling: {CONTACT_PHONE}"
+        )
+    prompt = (
+        "Siz Osteowell Telegram botining yordamchisisiz. "
+        "Foydalanuvchining savoliga o'zbek tilida, qisqa va aniq javob bering. "
+        f"Agar aloqa ma'lumoti kerak bo'lsa: {CONTACT_PHONE}.\n\n"
+        f"Foydalanuvchi savoli: {user_text}"
+    )
     try:
-        text = await asyncio.wait_for(
-            asyncio.to_thread(_call), timeout=HTTP_TIMEOUT
+        response = await asyncio.to_thread(
+            gemini_client.models.generate_content,
+            model="gemini-2.5-flash",
+            contents=prompt,
         )
-        return (
-            text or "Kechirasiz, hozircha javob shakllantirib bo'lmadi."
-        )
-    except asyncio.TimeoutError:
-        log.warning("Gemini API timeout (%ss)", HTTP_TIMEOUT)
-        return (
-            "So'rov vaqti tugadi. Iltimos, birozdan so'ng qayta urinib"
-            " ko'ring."
-        )
+        return response.text or "Kechirasiz, javob shakllantirib bo'lmadi."
     except Exception as exc:
-        log.exception("Gemini API xatosi: %s", exc)
+        logger.exception("Gemini API xatosi: %s", exc)
         return (
-            "AI xizmatida vaqtinchalik xatolik yuz berdi. Iltimos, keyinroq"
-            " urinib ko'ring."
+            "AI bilan bog'lanishda xatolik yuz berdi. "
+            f"Iltimos, keyinroq urinib ko'ring yoki bog'laning: {CONTACT_PHONE}"
         )
 
 
-# =============================================================================
-# 4. KEYBOARDS & BOT SETUP
-# =============================================================================
-MAIN_MENU_KB = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="Mahsulot"), KeyboardButton(text="Dorixona")],
-        [KeyboardButton(text="Maslahat"), KeyboardButton(text="Taqqoslash")],
-        [
-            KeyboardButton(text="Ovozli yordam"),
-            KeyboardButton(text="Yo'riqnoma"),
-        ],
-        [KeyboardButton(text="Operator"), KeyboardButton(text="Kabinet")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Kerakli bo'limni tanlang yoki savol yozing...",
-)
-
-LOCATION_KB = ReplyKeyboardMarkup(
-    keyboard=[
-        [
-            KeyboardButton(
-                text="Joylashuvni yuborish", request_location=True
-            )
-        ],
-        [KeyboardButton(text="Orqaga")],
-    ],
-    resize_keyboard=True,
-    one_time_keyboard=True,
-)
-
-user_modes: dict[int, str] = {}
-dp = Dispatcher()  # pylint: disable=invalid-name
-
-# =============================================================================
-# 5. COMMAND & MENU HANDLERS
-# =============================================================================
-
-
-@dp.message(CommandStart())
+@router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    if message.from_user:
-        upsert_user(
-            message.from_user.id,
-            message.from_user.full_name,
-            message.from_user.username,
-        )
-    if message.from_user:
-        user_modes.pop(message.from_user.id, None)
+    safe_contact = html.escape(CONTACT_PHONE)
     await message.answer(
-        f"Assalomu alaykum! <b>{PRODUCT_NAME}</b> AI botiga xush kelibsiz.\n"
-        "Quyidagi menyudan kerakli bo'limni tanlang:",
-        reply_markup=MAIN_MENU_KB,
+        f"Assalomu alaykum! <b>Osteowell</b> botiga xush kelibsiz.\n\n"
+        "• Yaqin atrofdagi dorixonalarni topish uchun joylashuvingizni yuboring "
+        "(avval 10 km, topilmasa 30 km, u ham bo'lmasa butun viloyat bo'yicha qidiriladi).\n"
+        "• Dorixona nomi yoki savolingizni matn ko'rinishida yozishingiz mumkin.\n"
+        f"• Aloqa: <b>{safe_contact}</b>",
+        reply_markup=main_keyboard(),
     )
 
 
-@dp.message(Command("help"))
-async def cmd_help(message: Message) -> None:
+@router.message(F.text == "📞 Aloqa")
+async def handle_contact(message: Message) -> None:
+    safe_contact = html.escape(CONTACT_PHONE)
     await message.answer(
-        "Mavjud bo'limlar:\n"
-        "• <b>Mahsulot</b> — tarkibi va asosiy ma'lumot\n"
-        "• <b>Dorixona</b> — yaqin atrofdagi dorixonalar\n"
-        "• <b>Maslahat</b> — AI mutaxassisdan maslahat\n"
-        "• <b>Taqqoslash</b> — mahsulotlarni taqqoslash\n"
-        "• <b>Ovozli yordam</b> — ovozli savol yuborish\n"
-        "• <b>Yo'riqnoma</b> — qo'llash tartibi\n"
-        "• <b>Operator</b> — jonli operator bilan bog'lanish\n"
-        "• <b>Kabinet</b> — shaxsiy profilingiz",
-        reply_markup=MAIN_MENU_KB,
+        f"Osteowell aloqa raqami: <b>{safe_contact}</b>",
+        reply_markup=main_keyboard(),
     )
 
 
-@dp.message(F.text == "Orqaga")
-async def handle_back(message: Message) -> None:
-    if message.from_user:
-        user_modes.pop(message.from_user.id, None)
-    await message.answer("Asosiy menyu:", reply_markup=MAIN_MENU_KB)
-
-
-@dp.message(F.text == "Mahsulot")
-async def handle_mahsulot(message: Message) -> None:
-    if message.from_user:
-        user_modes.pop(message.from_user.id, None)
-    await message.answer(
-        f"<b>{PRODUCT_NAME}</b> haqida ma'lumot:\n"
-        "Suyak va bo'g'imlar salomatligini qo'llab-quvvatlash uchun"
-        " mo'ljallangan mahsulot.\nBatafsil tarkib yoki qo'llash haqida"
-        " savolingiz bo'lsa, <b>Maslahat</b> bo'limidan yozing.",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.text == "Dorixona")
-async def handle_dorixona(message: Message) -> None:
-    if message.from_user:
-        user_modes.pop(message.from_user.id, None)
-    await message.answer(
-        "Sizga eng yaqin dorixonalarni topish uchun joylashuvingizni yuboring"
-        " yoki shahar/tuman nomini yozing:",
-        reply_markup=LOCATION_KB,
-    )
-
-
-@dp.message(F.location)
+@router.message(F.location)
 async def handle_location(message: Message) -> None:
-    loc = message.location
-    if not loc:
-        return
-    cache_key = f"{round(loc.latitude, 2)}:{round(loc.longitude, 2)}"
-    cached = get_cached_pharmacies(cache_key)
-    if cached:
-        await message.answer(cached, reply_markup=MAIN_MENU_KB)
-        return
-
-    reply = (
-        "Joylashuvingiz qabul qilindi (10 km radius bo'yicha qidiruv).\n"
-        f"Koordinatalar: <code>{loc.latitude:.4f}, {loc.longitude:.4f}</code>\n\n"
-        "Hozircha bu hudud bo'yicha aniq hamkor dorixonalar ro'yxatini"
-        " <b>Operator</b> orqali tekshirishingiz mumkin."
-    )
-    set_cached_pharmacies(cache_key, reply)
-    await message.answer(reply, reply_markup=MAIN_MENU_KB)
-
-
-@dp.message(F.text == "Maslahat")
-async def handle_maslahat(message: Message) -> None:
-    if message.from_user:
-        user_modes[message.from_user.id] = "maslahat"
-    await message.answer(
-        "Savolingizni yozib yuboring — AI yordamchi sizga batafsil javob"
-        " beradi:",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.text == "Taqqoslash")
-async def handle_taqqoslash(message: Message) -> None:
-    if message.from_user:
-        user_modes[message.from_user.id] = "taqqoslash"
-    await message.answer(
-        f"Qaysi mahsulotni <b>{PRODUCT_NAME}</b> bilan"
-        " taqqoslamoqchisiz? Nomini yozing:",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.text == "Ovozli yordam")
-async def handle_ovozli_yordam(message: Message) -> None:
-    if message.from_user:
-        user_modes[message.from_user.id] = "maslahat"
-    await message.answer(
-        "Ovozli xabar yuborishingiz mumkin — hozircha matnli savollar"
-        " to'liq AI orqali qayta ishlanadi, ovozli xabarlarni esa"
-        " operatorimiz ko'rib chiqadi.",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.voice)
-async def handle_voice(message: Message) -> None:
-    if ADMIN_ID and message.from_user:
-        try:
-            await message.forward(ADMIN_ID)
-        except Exception as exc:
-            log.warning(
-                "Ovozli xabarni adminga yuborishda xato: %s", exc
-            )
-    await message.answer(
-        "Ovozli xabaringiz qabul qilindi. Tez orada javob beramiz yoki"
-        " savolingizni matn shaklida yozib yuborishingiz mumkin.",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.text == "Yo'riqnoma")
-async def handle_yoriqnoma(message: Message) -> None:
-    if message.from_user:
-        user_modes.pop(message.from_user.id, None)
-    await message.answer(
-        f"<b>{PRODUCT_NAME}</b> qo'llash yo'riqnomasi:\n"
-        "1. Qadoqdagi ko'rsatmaga qat'iy amal qiling.\n"
-        "2. Dozani shifokor yoki farmatsevt tavsiyasiga ko'ra tanlang.\n"
-        "3. Bolalar qo'li yetmaydigan, quruq joyda saqlang.\n\n"
-        "Nojo'ya ta'sir sezilsa, foydalanishni to'xtatib shifokorga"
-        " murojaat qiling.",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.text == "Operator")
-async def handle_operator(message: Message) -> None:
-    if message.from_user:
-        user_modes.pop(message.from_user.id, None)
-    await message.answer(
-        "Operator bilan bog'lanish:\n"
-        f"Telefon: <b>{OPERATOR_PHONE}</b>",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.text == "Kabinet")
-async def handle_kabinet(message: Message) -> None:
-    if not message.from_user:
-        return
-    user_modes.pop(message.from_user.id, None)
-    upsert_user(
-        message.from_user.id,
-        message.from_user.full_name,
-        message.from_user.username,
-    )
-    stats = get_user_stats(message.from_user.id)
-    await message.answer(
-        "<b>Shaxsiy kabinet</b>\n"
-        f"Ism: {stats['full_name']}\n"
-        f"Username: {stats['username']}\n"
-        f"Ro'yxatdan o'tgan sana: {stats['created_at']}\n"
-        f"Berilgan maslahat savollari: {stats['consultations']}",
-        reply_markup=MAIN_MENU_KB,
-    )
-
-
-@dp.message(F.text)
-async def handle_free_text(message: Message) -> None:
-    if not message.text or not message.from_user:
-        return
-    user_id = message.from_user.id
-    upsert_user(
-        user_id, message.from_user.full_name, message.from_user.username
-    )
-
-    mode = user_modes.get(user_id, "maslahat")
-    if mode == "taqqoslash":
-        prompt = (
-            f"{PRODUCT_NAME} va {message.text} mahsulotlarini qisqa va"
-            " xolis taqqoslang."
+    lat = message.location.latitude
+    lon = message.location.longitude
+    try:
+        rows, scope_label = await search_pharmacies_cascade(lat, lon)
+    except Exception as exc:
+        logger.exception("PostGIS qidiruv xatosi: %s", exc)
+        await message.answer(
+            "Ma'lumotlar bazasidan qidirishda xatolik yuz berdi."
         )
-    else:
-        prompt = message.text
+        return
 
-    wait_msg = await message.answer("Javob tayyorlanmoqda...")
-    answer = await ask_gemini(prompt)
-    save_consultation(user_id, message.text, answer)
-    await wait_msg.edit_text(answer)
+    if not rows:
+        safe_contact = html.escape(CONTACT_PHONE)
+        await message.answer(
+            "Hozircha bazada dorixona topilmadi.\n"
+            f"Yordam uchun: <b>{safe_contact}</b>"
+        )
+        return
+
+    lines = [f"📍 <b>Topilgan dorixonalar — {html.escape(scope_label)}:</b>\n"]
+    for idx, row in enumerate(rows, start=1):
+        dist_km = row["distance_m"] / 1000.0
+        addr = (
+            html.escape(row["address"])
+            if row["address"]
+            else "Manzil ko'rsatilmagan"
+        )
+        phone = (
+            html.escape(row["phone"]) if row["phone"] else CONTACT_PHONE
+        )
+        name = html.escape(row["name"])
+        lines.append(
+            f"{idx}. <b>{name}</b> — {dist_km:.2f} km\n"
+            f"  📫 {addr}\n"
+            f" 📞 {phone}"
+        )
+
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
-# =============================================================================
-# 6. STARTUP & POLLING CYCLE
-# =============================================================================
+@router.message(F.text)
+async def handle_text(message: Message) -> None:
+    text = (message.text or "").strip()
+    if not text:
+        return
+
+    try:
+        matches = await search_pharmacies_by_name(text)
+    except Exception as exc:
+        logger.exception("Nom bo'yicha qidiruv xatosi: %s", exc)
+        matches = []
+
+    if matches:
+        lines = ["🔎 <b>Topilgan dorixonalar:</b>\n"]
+        for idx, row in enumerate(matches, start=1):
+            addr = (
+                html.escape(row["address"])
+                if row["address"]
+                else "Manzil ko'rsatilmagan"
+            )
+            phone = (
+                html.escape(row["phone"])
+                if row["phone"]
+                else CONTACT_PHONE
+            )
+            name = html.escape(row["name"])
+            lines.append(
+                f"{idx}. <b>{name}</b>\n" f" 📫 {addr}\n" f" 📞 {phone}"
+            )
+        await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+
+    reply_text = await ask_gemini(text)
+    await send_long_message(message, reply_text, parse_mode=None)
 
 
 async def main() -> None:
-    init_db()
+    global db_pool
+    db_pool = await init_db()
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    log.info(
-        "Ostoewell AI bot ishga tushmoqda (model=%s)...", GEMINI_MODEL
-    )
+    dp = Dispatcher()
+    dp.include_router(router)
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(
-            bot, allowed_updates=dp.resolve_used_update_types()
-        )
+        logger.info("Osteowell bot ishga tushdi...")
+        await dp.start_polling(bot)
     finally:
         await bot.session.close()
-        log.info("Bot to'xtatildi.")
+        if db_pool is not None:
+            await db_pool.close()
+        logger.info("Ma'lumotlar bazasi ulanishi yopildi.")
 
 
 if __name__ == "__main__":
